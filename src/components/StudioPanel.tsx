@@ -22,6 +22,7 @@ import type {
   DocumentArtifact,
   SlideDeckArtifact,
   SlideItem,
+  SlideLayout,
   SlideThemeId,
   StudioArtifact,
   VisualArtifact,
@@ -40,19 +41,23 @@ import { MarkdownRenderer } from './MarkdownRenderer';
 
 interface StudioPanelProps {
   artifact: StudioArtifact;
+  widthPercent?: number;
   onUpdateArtifact: (updated: StudioArtifact) => void;
   onClose: () => void;
   onRefineDocument?: (doc: DocumentArtifact, instruction: string) => Promise<void>;
-  onIterateVisual?: (visual: VisualArtifact, nextPrompt: string) => Promise<void>;
+  onIterateVisual?: (visual: VisualArtifact, nextPrompt: string, nextStyle?: string) => Promise<void>;
+  onNotify?: (message: string) => void;
   isRefining?: boolean;
 }
 
 export function StudioPanel({
   artifact,
+  widthPercent,
   onUpdateArtifact,
   onClose,
   onRefineDocument,
   onIterateVisual,
+  onNotify,
   isRefining = false,
 }: StudioPanelProps) {
   return (
@@ -64,7 +69,8 @@ export function StudioPanel({
             ? 'Slides Studio'
             : 'Visual Studio'
       }
-      className="fixed inset-0 z-30 flex h-full w-full flex-col border-l border-neutral-200 bg-white lg:static lg:z-auto lg:w-[50%] xl:w-[52%] dark:border-neutral-800 dark:bg-[#1C1C1C]"
+      style={widthPercent ? { ['--studio-w' as string]: `${widthPercent}%` } : undefined}
+      className="fixed inset-0 z-30 flex h-full w-full flex-col border-l border-neutral-200 bg-white lg:static lg:z-auto lg:w-[var(--studio-w,52%)] lg:shrink-0 dark:border-neutral-800 dark:bg-[#1C1C1C]"
     >
       {artifact.type === 'document' && (
         <DocumentStudioView
@@ -72,17 +78,24 @@ export function StudioPanel({
           onChange={onUpdateArtifact}
           onClose={onClose}
           onRefine={onRefineDocument}
+          onNotify={onNotify}
           isRefining={isRefining}
         />
       )}
       {artifact.type === 'slides' && (
-        <SlideDeckStudioView deck={artifact} onChange={onUpdateArtifact} onClose={onClose} />
+        <SlideDeckStudioView
+          deck={artifact}
+          onChange={onUpdateArtifact}
+          onClose={onClose}
+          onNotify={onNotify}
+        />
       )}
       {artifact.type === 'visual' && (
         <VisualStudioView
           visual={artifact}
           onClose={onClose}
           onIterate={onIterateVisual}
+          onNotify={onNotify}
           isRefining={isRefining}
         />
       )}
@@ -99,12 +112,14 @@ function DocumentStudioView({
   onChange,
   onClose,
   onRefine,
+  onNotify,
   isRefining,
 }: {
   doc: DocumentArtifact;
   onChange: (next: DocumentArtifact) => void;
   onClose: () => void;
   onRefine?: (doc: DocumentArtifact, instruction: string) => Promise<void>;
+  onNotify?: (message: string) => void;
   isRefining: boolean;
 }) {
   const [mode, setMode] = useState<'preview' | 'edit'>('preview');
@@ -118,6 +133,7 @@ function DocumentStudioView({
     try {
       await navigator.clipboard.writeText(`# ${doc.title}\n\n${doc.content}`);
       setCopied(true);
+      onNotify?.('Document copied');
       window.setTimeout(() => setCopied(false), 1800);
     } catch {
       setStatusError('Could not access clipboard.');
@@ -129,6 +145,7 @@ function DocumentStudioView({
     setStatusError(null);
     try {
       await exportDocumentToDocx(doc);
+      onNotify?.('Downloaded .docx');
     } catch (err) {
       setStatusError(err instanceof Error ? err.message : 'Export failed.');
     } finally {
@@ -240,7 +257,7 @@ function DocumentStudioView({
             ))}
           </div>
           <span className="font-mono text-[11px] text-neutral-500 tabular-nums dark:text-neutral-400">
-            {stats.words} words · {stats.readingMinutes} min read
+            {isRefining ? 'Refining document...' : `${stats.words} words · ${stats.readingMinutes} min read`}
           </span>
         </div>
       )}
@@ -322,10 +339,12 @@ function SlideDeckStudioView({
   deck,
   onChange,
   onClose,
+  onNotify,
 }: {
   deck: SlideDeckArtifact;
   onChange: (next: SlideDeckArtifact) => void;
   onClose: () => void;
+  onNotify?: (message: string) => void;
 }) {
   const [activeIndex, setActiveIndex] = useState(0);
   const [isEditingSlide, setIsEditingSlide] = useState(false);
@@ -363,6 +382,7 @@ function SlideDeckStudioView({
     const nextSlides = [...deck.slides, createBlankSlide(deck.slides.length)];
     onChange({ ...deck, slides: nextSlides, updatedAt: Date.now() });
     setActiveIndex(nextSlides.length - 1);
+    onNotify?.('Slide added');
   };
 
   const handleDeleteSlide = () => {
@@ -370,6 +390,7 @@ function SlideDeckStudioView({
     const nextSlides = deck.slides.filter((_, idx) => idx !== safeIndex);
     onChange({ ...deck, slides: nextSlides, updatedAt: Date.now() });
     setActiveIndex(Math.max(0, safeIndex - 1));
+    onNotify?.('Slide deleted');
   };
 
   const handleMoveSlide = (direction: -1 | 1) => {
@@ -384,6 +405,7 @@ function SlideDeckStudioView({
     setExportError(null);
     try {
       await exportSlideDeckToPptx(deck);
+      onNotify?.('Downloaded .pptx');
     } catch (err) {
       setExportError(err instanceof Error ? err.message : 'PowerPoint export failed.');
     } finally {
@@ -565,17 +587,47 @@ function SlideDeckStudioView({
           {/* Inline Slide Editor */}
           {isEditingSlide ? (
             <div className="space-y-3 rounded-2xl border border-neutral-200 bg-neutral-50/70 p-4 dark:border-neutral-800 dark:bg-[#171717]">
-              <div>
-                <label htmlFor="slide-title-edit" className="block text-xs font-medium text-neutral-500 dark:text-neutral-400">
-                  Slide heading
-                </label>
-                <input
-                  id="slide-title-edit"
-                  type="text"
-                  value={currentSlide.title}
-                  onChange={(e) => updateCurrentSlide({ title: e.target.value })}
-                  className="mt-1 w-full rounded-lg border border-neutral-200 bg-white px-3 py-1.5 text-sm font-medium text-neutral-900 focus:border-teal-700 focus:outline-none dark:border-neutral-700 dark:bg-[#242424] dark:text-neutral-100"
-                />
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div className="sm:col-span-2">
+                  <label htmlFor="slide-title-edit" className="block text-xs font-medium text-neutral-500 dark:text-neutral-400">
+                    Slide heading
+                  </label>
+                  <input
+                    id="slide-title-edit"
+                    type="text"
+                    value={currentSlide.title}
+                    onChange={(e) => updateCurrentSlide({ title: e.target.value })}
+                    className="mt-1 w-full rounded-lg border border-neutral-200 bg-white px-3 py-1.5 text-sm font-medium text-neutral-900 focus:border-teal-700 focus:outline-none dark:border-neutral-700 dark:bg-[#242424] dark:text-neutral-100"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="slide-layout-edit" className="block text-xs font-medium text-neutral-500 dark:text-neutral-400">
+                    Layout
+                  </label>
+                  <select
+                    id="slide-layout-edit"
+                    value={currentSlide.layout}
+                    onChange={(e) => {
+                      const nextLayout = e.target.value as SlideLayout;
+                      updateCurrentSlide({
+                        layout: nextLayout,
+                        bullets:
+                          currentSlide.bullets ??
+                          (nextLayout === 'bullets' || nextLayout === 'two-column' || nextLayout === 'closing'
+                            ? ['Key takeaway']
+                            : undefined),
+                      });
+                    }}
+                    className="mt-1 w-full rounded-lg border border-neutral-200 bg-white px-2.5 py-1.5 text-sm text-neutral-800 focus:border-teal-700 focus:outline-none dark:border-neutral-700 dark:bg-[#242424] dark:text-neutral-100"
+                  >
+                    <option value="title">Title</option>
+                    <option value="bullets">Bullets</option>
+                    <option value="two-column">Two Column</option>
+                    <option value="metrics">Metrics</option>
+                    <option value="quote">Quote</option>
+                    <option value="closing">Closing</option>
+                  </select>
+                </div>
               </div>
               <div>
                 <label htmlFor="slide-subtitle-edit" className="block text-xs font-medium text-neutral-500 dark:text-neutral-400">
@@ -893,25 +945,36 @@ function SlideCanvas({
 /*                                VISUAL STUDIO                               */
 /* -------------------------------------------------------------------------- */
 
+const VISUAL_STYLE_PRESETS = [
+  'Editorial Vector',
+  'Minimal Diagram',
+  'Architectural Blueprint',
+  'Botanical Print',
+];
+
 function VisualStudioView({
   visual,
   onClose,
   onIterate,
+  onNotify,
   isRefining,
 }: {
   visual: VisualArtifact;
   onClose: () => void;
-  onIterate?: (visual: VisualArtifact, nextPrompt: string) => Promise<void>;
+  onIterate?: (visual: VisualArtifact, nextPrompt: string, nextStyle?: string) => Promise<void>;
+  onNotify?: (message: string) => void;
   isRefining: boolean;
 }) {
   const [promptDraft, setPromptDraft] = useState(visual.prompt);
+  const [styleDraft, setStyleDraft] = useState(visual.style || 'Editorial Vector');
   const [copiedHex, setCopiedHex] = useState<string | null>(null);
   const [exportingPng, setExportingPng] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     setPromptDraft(visual.prompt);
-  }, [visual.id, visual.prompt]);
+    setStyleDraft(visual.style || 'Editorial Vector');
+  }, [visual.id, visual.prompt, visual.style]);
 
   const safeSvg = sanitizeSvgMarkup(visual.svgMarkup, visual.aspectRatio);
 
@@ -920,6 +983,7 @@ function VisualStudioView({
     setError(null);
     try {
       await exportVisualToPng(visual);
+      onNotify?.('Downloaded 2x .png');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'PNG export failed.');
     } finally {
@@ -942,7 +1006,10 @@ function VisualStudioView({
         <div className="flex items-center gap-1.5">
           <button
             type="button"
-            onClick={() => exportVisualToSvg(visual)}
+            onClick={() => {
+              exportVisualToSvg(visual);
+              onNotify?.('Downloaded .svg');
+            }}
             aria-label="Download SVG vector"
             className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-200 px-2.5 py-1.5 text-xs font-medium whitespace-nowrap text-neutral-700 hover:bg-neutral-50 dark:border-neutral-700 dark:text-neutral-200 dark:hover:bg-neutral-800"
           >
@@ -999,6 +1066,7 @@ function VisualStudioView({
                       try {
                         await navigator.clipboard.writeText(hex);
                         setCopiedHex(hex);
+                        onNotify?.(`Copied ${hex}`);
                         window.setTimeout(() => setCopiedHex(null), 1500);
                       } catch {
                         // ignore
@@ -1024,17 +1092,31 @@ function VisualStudioView({
               onSubmit={(e) => {
                 e.preventDefault();
                 if (promptDraft.trim()) {
-                  void onIterate(visual, promptDraft.trim());
+                  void onIterate(visual, promptDraft.trim(), styleDraft);
                 }
               }}
-              className="space-y-2 rounded-2xl border border-neutral-200 bg-neutral-50/70 p-4 dark:border-neutral-800 dark:bg-[#171717]"
+              className="space-y-3 rounded-2xl border border-neutral-200 bg-neutral-50/70 p-4 dark:border-neutral-800 dark:bg-[#171717]"
             >
-              <label
-                htmlFor="visual-iterate-prompt"
-                className="block text-xs font-medium text-neutral-600 dark:text-neutral-400"
-              >
-                Adjust prompt & regenerate
-              </label>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label
+                  htmlFor="visual-iterate-prompt"
+                  className="text-xs font-medium text-neutral-600 dark:text-neutral-400"
+                >
+                  Adjust prompt & regenerate
+                </label>
+                <select
+                  aria-label="Visual style preset"
+                  value={styleDraft}
+                  onChange={(e) => setStyleDraft(e.target.value)}
+                  className="rounded-lg border border-neutral-200 bg-white px-2.5 py-1 text-xs font-medium text-neutral-700 focus:outline-none dark:border-neutral-700 dark:bg-[#242424] dark:text-neutral-200"
+                >
+                  {VISUAL_STYLE_PRESETS.map((preset) => (
+                    <option key={preset} value={preset}>
+                      {preset}
+                    </option>
+                  ))}
+                </select>
+              </div>
               <textarea
                 id="visual-iterate-prompt"
                 rows={2}

@@ -1,6 +1,24 @@
-import type { ChatThread } from '../types/chat';
+import type { ChatThread, ProjectFolder } from '../types/chat';
+
+export function createSeedProjects(now: number = Date.now()): ProjectFolder[] {
+  return [
+    {
+      id: 'proj-product-launch',
+      name: 'Product Launch',
+      color: 'teal',
+      createdAt: now - 5 * 24 * 60 * 60 * 1000,
+    },
+    {
+      id: 'proj-team-ops',
+      name: 'Team & Planning',
+      color: 'amber',
+      createdAt: now - 4 * 24 * 60 * 60 * 1000,
+    },
+  ];
+}
 
 export function createSeedThreads(now: number = Date.now()): ChatThread[] {
+  const oneHourAgo = now - 1 * 60 * 60 * 1000;
   const twoHoursAgo = now - 2 * 60 * 60 * 1000;
   const yesterday = now - 26 * 60 * 60 * 1000;
   const threeDaysAgo = now - 3 * 24 * 60 * 60 * 1000;
@@ -9,6 +27,7 @@ export function createSeedThreads(now: number = Date.now()): ChatThread[] {
     {
       id: 'seed-ppt-launch',
       title: 'Q4 Product Launch Deck',
+      projectId: 'proj-product-launch',
       createdAt: twoHoursAgo - 60000,
       updatedAt: twoHoursAgo,
       pinned: true,
@@ -25,7 +44,7 @@ export function createSeedThreads(now: number = Date.now()): ChatThread[] {
           role: 'assistant',
           toolMode: 'slides',
           content:
-            'I created a 5-slide launch deck for the **Quiet Home Air Purifier**. You can browse slides, switch themes, edit text directly, present full-screen, or download the `.pptx` file in the Slides Studio.',
+            'I created a 5-slide launch deck for the **Quiet Home Air Purifier**. Click the card below to preview slides, annotate any spot with comments, edit text directly, present full-screen, or download `.pptx`.',
           createdAt: twoHoursAgo,
           artifact: {
             id: 'art-deck-q4',
@@ -102,8 +121,139 @@ export function createSeedThreads(now: number = Date.now()): ChatThread[] {
       ],
     },
     {
+      id: 'seed-html-landing',
+      title: 'Quiet Purifier Pre-Order Page',
+      projectId: 'proj-product-launch',
+      createdAt: oneHourAgo - 60000,
+      updatedAt: oneHourAgo,
+      pinned: false,
+      messages: [
+        {
+          id: 'seed-html-m1',
+          role: 'user',
+          toolMode: 'html',
+          content: 'Build an interactive HTML pre-order card with finish selector and room size calculator for the Quiet Air Purifier.',
+          createdAt: oneHourAgo - 60000,
+        },
+        {
+          id: 'seed-html-m2',
+          role: 'assistant',
+          toolMode: 'html',
+          content:
+            'I built an interactive single-page **HTML prototype** with finish switching and a live room-size air-change calculator. Click below to preview, inspect the code, drop annotation pins, or download `.html`.',
+          createdAt: oneHourAgo,
+          artifact: {
+            id: 'art-html-preorder',
+            type: 'html',
+            title: 'Quiet Air — Pre-Order Prototype',
+            subtitle: 'Interactive HTML · Finish selector & room calculator',
+            updatedAt: oneHourAgo,
+            html: `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Quiet Air — Pre-Order</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #FAF9F7; color: #171717; line-height: 1.5; padding: 32px 20px; }
+  .wrap { max-width: 760px; margin: 0 auto; background: #fff; border: 1px solid #E7E5E4; border-radius: 24px; padding: 32px; }
+  .eyebrow { font-size: 12px; font-weight: 600; color: #0F766E; letter-spacing: 0.04em; text-transform: uppercase; }
+  h1 { font-size: 28px; letter-spacing: -0.02em; margin-top: 8px; }
+  .sub { color: #57534E; font-size: 14px; margin-top: 6px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 24px; margin-top: 28px; }
+  .preview { border-radius: 18px; padding: 28px; display: flex; flex-direction: column; justify-content: space-between; min-height: 220px; transition: background 0.25s ease; background: #F5F5F4; border: 1px solid #E7E5E4; }
+  .unit { width: 92px; height: 132px; border-radius: 22px; margin: 12px auto; box-shadow: inset 0 0 0 1px rgba(0,0,0,0.08), 0 14px 28px rgba(0,0,0,0.08); transition: background 0.25s ease; }
+  .swatches { display: flex; gap: 10px; margin-top: 12px; }
+  .swatch { padding: 7px 12px; border-radius: 999px; border: 1px solid #D6D3D1; background: #fff; font-size: 12px; font-weight: 500; cursor: pointer; }
+  .swatch.active { background: #171717; color: #fff; border-color: #171717; }
+  .calc { border: 1px solid #E7E5E4; border-radius: 18px; padding: 20px; background: #FAFAF9; }
+  .calc label { display: flex; justify-content: space-between; font-size: 13px; font-weight: 600; margin-bottom: 10px; }
+  input[type="range"] { width: 100%; accent-color: #0F766E; }
+  .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 16px; }
+  .stat { background: #fff; border: 1px solid #E7E5E4; border-radius: 12px; padding: 12px; }
+  .stat-val { font-size: 20px; font-weight: 700; color: #0F766E; }
+  .stat-lbl { font-size: 11px; color: #57534E; margin-top: 2px; }
+  .cta { margin-top: 20px; width: 100%; padding: 12px 18px; border: none; border-radius: 12px; background: #171717; color: #fff; font-size: 14px; font-weight: 600; cursor: pointer; }
+  .cta:hover { background: #2E2E2E; }
+  .note { font-size: 12px; color: #0F766E; margin-top: 10px; min-height: 18px; }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="eyebrow">Q4 Edition · Ships November 4</div>
+    <h1>Quiet Home Air Purifier</h1>
+    <p class="sub">Whisper-quiet 21 dB sleep mode with medical-grade H13 HEPA filtration.</p>
+    <div class="grid">
+      <div>
+        <div class="preview" id="stage">
+          <div style="font-size:12px;color:#57534E;display:flex;justify-content:space-between;">
+            <span id="finishLabel">Chalk Stone</span>
+            <span>$289</span>
+          </div>
+          <div class="unit" id="unit" style="background:#EAE6DF;"></div>
+          <div style="font-size:11px;color:#78716C;text-align:center;">Anodized top grille · Washable pre-filter</div>
+        </div>
+        <div class="swatches" role="group" aria-label="Finish selector">
+          <button class="swatch active" data-name="Chalk Stone" data-color="#EAE6DF">Chalk Stone</button>
+          <button class="swatch" data-name="Sage Mist" data-color="#D7E2DC">Sage Mist</button>
+          <button class="swatch" data-name="Matte Charcoal" data-color="#2E2E2E">Charcoal</button>
+        </div>
+      </div>
+      <div class="calc">
+        <label for="sqft"><span>Room size</span><span id="sqftOut">280 sq ft</span></label>
+        <input id="sqft" type="range" min="120" max="600" step="20" value="280" />
+        <div class="stats">
+          <div class="stat">
+            <div class="stat-val" id="ach">4.8x</div>
+            <div class="stat-lbl">Air changes / hr</div>
+          </div>
+          <div class="stat">
+            <div class="stat-val" id="db">21 dB</div>
+            <div class="stat-lbl">Night mode noise</div>
+          </div>
+        </div>
+        <button class="cta" id="reserveBtn">Reserve for $289</button>
+        <div class="note" id="reserveNote"></div>
+      </div>
+    </div>
+  </div>
+  <script>
+    const unit = document.getElementById('unit');
+    const finishLabel = document.getElementById('finishLabel');
+    document.querySelectorAll('.swatch').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.swatch').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        unit.style.background = btn.dataset.color;
+        finishLabel.textContent = btn.dataset.name;
+      });
+    });
+    const slider = document.getElementById('sqft');
+    const sqftOut = document.getElementById('sqftOut');
+    const ach = document.getElementById('ach');
+    const db = document.getElementById('db');
+    slider.addEventListener('input', () => {
+      const sq = Number(slider.value);
+      sqftOut.textContent = sq + ' sq ft';
+      const changes = Math.max(2.1, (1340 / sq)).toFixed(1);
+      ach.textContent = changes + 'x';
+      db.textContent = sq > 420 ? '25 dB' : '21 dB';
+    });
+    document.getElementById('reserveBtn').addEventListener('click', () => {
+      document.getElementById('reserveNote').textContent = 'Reserved ' + finishLabel.textContent + ' unit for early Q4 delivery.';
+    });
+  </script>
+</body>
+</html>`,
+          },
+        },
+      ],
+    },
+    {
       id: 'seed-doc-brief',
       title: 'Team Offsite Agenda & Brief',
+      projectId: 'proj-team-ops',
       createdAt: yesterday - 60000,
       updatedAt: yesterday,
       pinned: false,
@@ -120,7 +270,7 @@ export function createSeedThreads(now: number = Date.now()): ChatThread[] {
           role: 'assistant',
           toolMode: 'doc',
           content:
-            'Your two-day offsite brief is ready in **Doc Studio**. You can edit any section inline, refine the tone with one click, or export to `.docx` and Markdown.',
+            'Your two-day offsite brief is ready in **Doc Studio**. You can highlight text to add comments, edit inline, refine with one click, or export to `.docx` and Markdown.',
           createdAt: yesterday,
           artifact: {
             id: 'art-doc-offsite',
@@ -158,6 +308,7 @@ Align product, engineering, and design on our three highest-impact initiatives f
     {
       id: 'seed-visual-diagram',
       title: 'Minimalist Sunlit Studio Poster',
+      projectId: null,
       createdAt: threeDaysAgo - 60000,
       updatedAt: threeDaysAgo,
       pinned: false,
@@ -174,7 +325,7 @@ Align product, engineering, and design on our three highest-impact initiatives f
           role: 'assistant',
           toolMode: 'visual',
           content:
-            'I designed a minimalist architectural illustration in **Visual Studio**. You can inspect the palette, iterate on the prompt, or export it as a crisp `.svg` or high-resolution `.png`.',
+            'I designed a minimalist architectural illustration in **Image Studio**. You can click on the artwork to drop annotation pins, inspect the palette, or export as `.svg` or high-resolution `.png`.',
           createdAt: threeDaysAgo,
           artifact: {
             id: 'art-vis-arch',

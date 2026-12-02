@@ -1,6 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUp,
+  Check,
+  ChevronDown,
+  Code2,
   FileText,
   Image as ImageIcon,
   MessageSquare,
@@ -12,7 +15,13 @@ import {
   Square,
   X,
 } from 'lucide-react';
-import type { Attachment, PromptTemplate, ToolMode } from '../types/chat';
+import type {
+  Attachment,
+  PromptTemplate,
+  ReasoningMode,
+  ResponseTone,
+  ToolMode,
+} from '../types/chat';
 import {
   formatFileSize,
   matchPromptTemplates,
@@ -26,6 +35,10 @@ interface ChatComposerProps {
   onChange: (next: string) => void;
   toolMode: ToolMode;
   onToolModeChange: (mode: ToolMode) => void;
+  reasoningMode: ReasoningMode;
+  onReasoningModeChange: (mode: ReasoningMode) => void;
+  responseTone: ResponseTone;
+  onResponseToneChange: (tone: ResponseTone) => void;
   visualAspectRatio: '1:1' | '4:3' | '16:9';
   onVisualAspectRatioChange: (ratio: '1:1' | '4:3' | '16:9') => void;
   slideCount: number;
@@ -37,38 +50,77 @@ interface ChatComposerProps {
   onSubmit: () => void;
   onStop: () => void;
   inputRef?: React.RefObject<HTMLTextAreaElement | null>;
+  fileInputRefExternal?: React.RefObject<HTMLInputElement | null>;
   centered?: boolean;
 }
 
 const MODE_OPTIONS: Array<{
   id: ToolMode;
   label: string;
+  shortLabel: string;
   placeholder: string;
   icon: typeof MessageSquare;
 }> = [
   {
     id: 'chat',
     label: 'Chat',
-    placeholder: 'Message Luma, drop a photo or document, or type / for templates...',
+    shortLabel: 'Chat',
+    placeholder: 'Message Luma, paste a screenshot, drop a file, or type /...',
     icon: MessageSquare,
   },
   {
-    id: 'doc',
-    label: 'Write Doc',
-    placeholder: 'Describe the brief, memo, report, or guide you want to draft...',
-    icon: FileText,
+    id: 'visual',
+    label: 'Create Image',
+    shortLabel: 'Image',
+    placeholder: 'Describe an image, illustration, diagram, or poster to create...',
+    icon: ImageIcon,
   },
   {
     id: 'slides',
-    label: 'Design Slides',
+    label: 'Design PPT',
+    shortLabel: 'PPT',
     placeholder: 'Describe your presentation topic, audience, or paste notes...',
     icon: Presentation,
   },
   {
-    id: 'visual',
-    label: 'Create Visual',
-    placeholder: 'Describe an illustration, diagram, poster, or clean visual to design...',
-    icon: ImageIcon,
+    id: 'html',
+    label: 'Build HTML',
+    shortLabel: 'HTML',
+    placeholder: 'Describe an interactive webpage, landing section, or tool to build...',
+    icon: Code2,
+  },
+  {
+    id: 'doc',
+    label: 'Write Doc',
+    shortLabel: 'Doc',
+    placeholder: 'Describe the brief, memo, report, or guide you want to draft...',
+    icon: FileText,
+  },
+];
+
+const MODEL_OPTIONS: Array<{
+  id: ReasoningMode;
+  shortLabel: string;
+  title: string;
+  desc: string;
+}> = [
+  {
+    id: 'instant',
+    shortLabel: 'Instant',
+    title: 'Luma Instant',
+    desc: 'Fastest everyday replies for quick tasks',
+  },
+  {
+    id: 'fast',
+    shortLabel: 'Auto',
+    title: 'Luma Auto',
+    desc: 'Balanced speed and intelligence (default)',
+  },
+  {
+    id: 'deep',
+    shortLabel: 'Thinking',
+    title: 'Luma Thinking',
+    desc: 'Deeper reasoning for complex analysis & planning',
   },
 ];
 
@@ -83,11 +135,72 @@ interface SpeechRecognitionLike {
   stop: () => void;
 }
 
+export async function filesToAttachments(
+  fileList: FileList | File[],
+  existingCount: number
+): Promise<{ accepted: Attachment[]; error: string | null }> {
+  const files = Array.from(fileList);
+  const accepted: Attachment[] = [];
+  let error: string | null = null;
+  let currentCount = existingCount;
+
+  for (const file of files) {
+    const check = validateFileForAttachment(file, currentCount);
+    if (!check.valid) {
+      error = check.error ?? 'Unable to attach file.';
+      continue;
+    }
+
+    const mimeType = normalizeMimeType(file.type, file.name);
+    const isTextLike =
+      mimeType === 'text/plain' ||
+      mimeType === 'text/markdown' ||
+      mimeType === 'text/csv' ||
+      mimeType === 'application/json';
+
+    if (isTextLike) {
+      const textContent = await file.text();
+      accepted.push({
+        id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        name: file.name,
+        mimeType,
+        size: file.size,
+        kind: 'document',
+        textContent,
+      });
+    } else {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error(`Could not read ${file.name}`));
+        reader.readAsDataURL(file);
+      });
+      const base64Data = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+      accepted.push({
+        id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        name: file.name,
+        mimeType,
+        size: file.size,
+        kind: check.kind === 'image' ? 'image' : 'document',
+        base64Data,
+        previewUrl: check.kind === 'image' ? dataUrl : undefined,
+      });
+    }
+    currentCount += 1;
+  }
+
+  return { accepted, error };
+}
+
 export function ChatComposer({
   value,
   onChange,
   toolMode,
   onToolModeChange,
+  reasoningMode,
+  onReasoningModeChange,
+  responseTone,
+  onResponseToneChange,
   visualAspectRatio,
   onVisualAspectRatioChange,
   slideCount,
@@ -99,28 +212,49 @@ export function ChatComposer({
   onSubmit,
   onStop,
   inputRef,
+  fileInputRefExternal,
   centered = false,
 }: ChatComposerProps) {
   const internalRef = useRef<HTMLTextAreaElement | null>(null);
   const textareaRef = inputRef ?? internalRef;
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const internalFileRef = useRef<HTMLInputElement | null>(null);
+  const fileInputRef = fileInputRefExternal ?? internalFileRef;
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const modelMenuRef = useRef<HTMLDivElement | null>(null);
 
   const [isDragging, setIsDragging] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [isListening, setIsListening] = useState(false);
   const [showTemplatesMenu, setShowTemplatesMenu] = useState(false);
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [activeTemplateIdx, setActiveTemplateIdx] = useState(0);
 
   const slashMatches = useMemo(() => matchPromptTemplates(value), [value]);
-  const visibleTemplates = showTemplatesMenu
-    ? PROMPT_TEMPLATES
-    : slashMatches;
+  const visibleTemplates = showTemplatesMenu ? PROMPT_TEMPLATES : slashMatches;
   const isPopoverOpen = visibleTemplates.length > 0;
 
   useEffect(() => {
     setActiveTemplateIdx(0);
   }, [value, showTemplatesMenu]);
+
+  // Close model menu on outside click or Escape
+  useEffect(() => {
+    if (!modelMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (modelMenuRef.current && !modelMenuRef.current.contains(e.target as Node)) {
+        setModelMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setModelMenuOpen(false);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [modelMenuOpen]);
 
   // Auto-resize textarea cleanly up to 200px
   useEffect(() => {
@@ -131,60 +265,34 @@ export function ChatComposer({
   }, [value, textareaRef]);
 
   const activeModeConfig = MODE_OPTIONS.find((m) => m.id === toolMode) ?? MODE_OPTIONS[0];
+  const activeModelConfig = MODEL_OPTIONS.find((m) => m.id === reasoningMode) ?? MODEL_OPTIONS[1];
 
-  const processFiles = async (fileList: FileList | File[]) => {
-    setUploadError(null);
-    const files = Array.from(fileList);
-    const accepted: Attachment[] = [];
-    let currentCount = attachments.length;
-
-    for (const file of files) {
-      const check = validateFileForAttachment(file, currentCount);
-      if (!check.valid) {
-        setUploadError(check.error ?? 'Unable to attach file.');
-        continue;
+  const processFiles = useCallback(
+    async (fileList: FileList | File[]) => {
+      setUploadError(null);
+      const { accepted, error } = await filesToAttachments(fileList, attachments.length);
+      if (error) setUploadError(error);
+      if (accepted.length > 0) {
+        onAddAttachments(accepted);
       }
+    },
+    [attachments.length, onAddAttachments]
+  );
 
-      const mimeType = normalizeMimeType(file.type, file.name);
-      const isTextLike =
-        mimeType === 'text/plain' ||
-        mimeType === 'text/markdown' ||
-        mimeType === 'text/csv' ||
-        mimeType === 'application/json';
-
-      if (isTextLike) {
-        const textContent = await file.text();
-        accepted.push({
-          id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          name: file.name,
-          mimeType,
-          size: file.size,
-          kind: 'document',
-          textContent,
-        });
-      } else {
-        const dataUrl = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(String(reader.result || ''));
-          reader.onerror = () => reject(new Error(`Could not read ${file.name}`));
-          reader.readAsDataURL(file);
-        });
-        const base64Data = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
-        accepted.push({
-          id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          name: file.name,
-          mimeType,
-          size: file.size,
-          kind: check.kind === 'image' ? 'image' : 'document',
-          base64Data,
-          previewUrl: check.kind === 'image' ? dataUrl : undefined,
-        });
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const imageFiles: File[] = [];
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      if (item.kind === 'file') {
+        const file = item.getAsFile();
+        if (file) imageFiles.push(file);
       }
-      currentCount += 1;
     }
-
-    if (accepted.length > 0) {
-      onAddAttachments(accepted);
+    if (imageFiles.length > 0) {
+      e.preventDefault();
+      void processFiles(imageFiles);
     }
   };
 
@@ -274,26 +382,33 @@ export function ChatComposer({
   };
 
   return (
-    <div className={`relative mx-auto w-full ${centered ? 'max-w-3xl' : 'max-w-3xl'}`}>
+    <div className="relative mx-auto w-full max-w-[740px]">
       {/* Slash Command / Prompt Template Popover */}
       {isPopoverOpen && (
         <div
           role="listbox"
           aria-label="Prompt templates"
-          className="absolute right-0 bottom-full left-0 z-30 mb-2 overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-lg dark:border-neutral-700 dark:bg-[#2A2A2A]"
+          className={`absolute right-0 left-0 z-30 overflow-hidden rounded-2xl border border-neutral-200/90 bg-white shadow-xl dark:border-neutral-700 dark:bg-[#2A2A2A] ${
+            centered ? 'top-full mt-2' : 'bottom-full mb-2'
+          }`}
         >
           <div className="flex items-center justify-between border-b border-neutral-100 px-3.5 py-2 text-xs text-neutral-500 dark:border-neutral-700/80 dark:text-neutral-400">
-            <span>Quick templates</span>
-            <button
-              type="button"
-              onClick={() => setShowTemplatesMenu(false)}
-              aria-label="Close templates menu"
-              className="rounded p-0.5 hover:text-neutral-800 dark:hover:text-neutral-200"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
+            <span className="font-medium">Quick templates</span>
+            <div className="flex items-center gap-2">
+              <span className="hidden font-mono text-[10px] text-neutral-400 sm:inline">
+                ↑↓ navigate · ↵ select · esc
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowTemplatesMenu(false)}
+                aria-label="Close templates menu"
+                className="rounded p-0.5 hover:text-neutral-800 dark:hover:text-neutral-200"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
-          <div className="max-h-64 overflow-y-auto p-1.5">
+          <div className="max-h-56 overflow-y-auto p-1.5">
             {visibleTemplates.map((tpl, idx) => (
               <button
                 key={tpl.id}
@@ -326,7 +441,7 @@ export function ChatComposer({
         </div>
       )}
 
-      {/* Main Composer Card */}
+      {/* Main Composer Card — elevated ChatGPT-style pill surface */}
       <div
         onDragOver={(e) => {
           e.preventDefault();
@@ -340,10 +455,10 @@ export function ChatComposer({
             void processFiles(e.dataTransfer.files);
           }
         }}
-        className={`rounded-3xl border transition-shadow ${
+        className={`rounded-[26px] border transition-all duration-150 ${
           isDragging
             ? 'border-teal-600 bg-teal-50/40 shadow-md dark:border-teal-400 dark:bg-teal-950/20'
-            : 'border-neutral-200/90 bg-[#F4F4F4] shadow-xs focus-within:border-neutral-300 focus-within:bg-white focus-within:shadow-sm dark:border-neutral-700/80 dark:bg-[#2F2F2F] dark:focus-within:border-neutral-600 dark:focus-within:bg-[#303030]'
+            : 'border-neutral-200/90 bg-white shadow-[0_2px_14px_rgba(0,0,0,0.05)] focus-within:border-neutral-300 focus-within:shadow-[0_4px_20px_rgba(0,0,0,0.08)] dark:border-neutral-700/90 dark:bg-[#2F2F2F] dark:shadow-[0_2px_16px_rgba(0,0,0,0.28)] dark:focus-within:border-neutral-600'
         }`}
       >
         {/* Attached photos / documents strip */}
@@ -352,7 +467,7 @@ export function ChatComposer({
             {attachments.map((att) => (
               <div
                 key={att.id}
-                className="group relative flex items-center gap-2.5 rounded-xl border border-neutral-200 bg-white py-1.5 pr-2 pl-2 text-xs text-neutral-800 dark:border-neutral-700 dark:bg-[#212121] dark:text-neutral-200"
+                className="group relative flex items-center gap-2.5 rounded-xl border border-neutral-200 bg-neutral-50 py-1.5 pr-2 pl-2 text-xs text-neutral-800 dark:border-neutral-700 dark:bg-[#212121] dark:text-neutral-200"
               >
                 {att.kind === 'image' && att.previewUrl ? (
                   <img
@@ -361,7 +476,7 @@ export function ChatComposer({
                     className="h-9 w-9 rounded-lg object-cover"
                   />
                 ) : (
-                  <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-neutral-100 text-neutral-600 dark:bg-neutral-800 dark:text-neutral-300">
+                  <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-white text-neutral-600 dark:bg-neutral-800 dark:text-neutral-300">
                     <FileText className="h-4 w-4" />
                   </div>
                 )}
@@ -375,7 +490,7 @@ export function ChatComposer({
                   type="button"
                   onClick={() => onRemoveAttachment(att.id)}
                   aria-label={`Remove attachment ${att.name}`}
-                  className="ml-1 rounded-full p-1 text-neutral-400 transition-colors hover:bg-neutral-100 hover:text-neutral-900 dark:hover:bg-neutral-800 dark:hover:text-white"
+                  className="ml-1 rounded-full p-1 text-neutral-400 transition-colors hover:bg-neutral-200/70 hover:text-neutral-900 dark:hover:bg-neutral-800 dark:hover:text-white"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
@@ -414,15 +529,15 @@ export function ChatComposer({
             value={value}
             onChange={(e) => onChange(e.target.value)}
             onKeyDown={handleKeyDown}
+            onPaste={handlePaste}
             placeholder={activeModeConfig.placeholder}
-            className="max-h-[200px] min-h-[28px] w-full resize-none bg-transparent text-[15px] leading-relaxed text-neutral-900 placeholder-neutral-500 focus:outline-none dark:text-neutral-100 dark:placeholder-neutral-400"
+            className="max-h-[200px] min-h-[28px] w-full resize-none bg-transparent text-[15px] leading-relaxed text-neutral-900 placeholder-neutral-400 focus:outline-none dark:text-neutral-100 dark:placeholder-neutral-400"
           />
         </div>
 
-        {/* Bottom Minimalist Control Bar (strict single-row, right-pinned send) */}
+        {/* Bottom Minimalist Control Bar (strict single-row, chatbox model picker + right-pinned send) */}
         <div className="flex items-center justify-between gap-2 px-3 pt-1 pb-2.5">
           <div className="flex min-w-0 items-center gap-1 overflow-x-auto">
-            {/* File / Photo Upload */}
             <input
               ref={fileInputRef}
               type="file"
@@ -440,8 +555,8 @@ export function ChatComposer({
               type="button"
               onClick={() => fileInputRef.current?.click()}
               aria-label="Attach photo or document"
-              title="Attach photo or document (PNG, JPG, PDF, MD, TXT, CSV)"
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-neutral-600 transition-colors hover:bg-neutral-200/80 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-300 dark:hover:bg-neutral-700 dark:hover:text-white"
+              title="Attach photo or document (or paste screenshot)"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-neutral-500 transition-colors hover:bg-neutral-100 hover:text-neutral-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-300 dark:hover:bg-neutral-700 dark:hover:text-white"
             >
               <Paperclip className="h-[17px] w-[17px]" />
             </button>
@@ -455,27 +570,19 @@ export function ChatComposer({
               className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 ${
                 showTemplatesMenu
                   ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-900'
-                  : 'text-neutral-600 hover:bg-neutral-200/80 hover:text-neutral-950 dark:text-neutral-300 dark:hover:bg-neutral-700 dark:hover:text-white'
+                  : 'text-neutral-500 hover:bg-neutral-100 hover:text-neutral-900 dark:text-neutral-300 dark:hover:bg-neutral-700 dark:hover:text-white'
               }`}
             >
               <Slash className="h-4 w-4" />
             </button>
 
-            <div className="mx-0.5 h-4 w-px shrink-0 bg-neutral-300/80 dark:bg-neutral-600" aria-hidden="true" />
+            <div className="mx-0.5 h-4 w-px shrink-0 bg-neutral-200 dark:bg-neutral-600" aria-hidden="true" />
 
-            {/* Compact Tool Selector */}
+            {/* Compact Artifact & Chat Tool Selector */}
             <div role="group" aria-label="Tool mode" className="flex shrink-0 items-center gap-0.5">
               {MODE_OPTIONS.map((mode) => {
                 const Icon = mode.icon;
                 const active = toolMode === mode.id;
-                const shortLabel =
-                  mode.id === 'doc'
-                    ? 'Doc'
-                    : mode.id === 'slides'
-                      ? 'Slides'
-                      : mode.id === 'visual'
-                        ? 'Visual'
-                        : 'Chat';
                 return (
                   <button
                     key={mode.id}
@@ -484,28 +591,28 @@ export function ChatComposer({
                     aria-pressed={active}
                     aria-label={mode.label}
                     title={mode.label}
-                    className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 ${
+                    className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 ${
                       active
                         ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-950'
-                        : 'text-neutral-600 hover:bg-neutral-200/80 hover:text-neutral-950 dark:text-neutral-300 dark:hover:bg-neutral-700 dark:hover:text-white'
+                        : 'text-neutral-600 hover:bg-neutral-100 hover:text-neutral-950 dark:text-neutral-300 dark:hover:bg-neutral-700 dark:hover:text-white'
                     }`}
                   >
                     <Icon className="h-3.5 w-3.5 shrink-0" />
-                    <span className="hidden sm:inline">{shortLabel}</span>
+                    <span className="hidden sm:inline">{mode.shortLabel}</span>
                   </button>
                 );
               })}
             </div>
 
-            {/* Contextual inline option for Slides or Visual */}
+            {/* Contextual inline option for PPT or Image */}
             {toolMode === 'slides' && (
-              <label className="ml-1 inline-flex shrink-0 items-center text-xs text-neutral-500 dark:text-neutral-400">
+              <label className="ml-0.5 inline-flex shrink-0 items-center text-xs text-neutral-500 dark:text-neutral-400">
                 <span className="sr-only">Slide count</span>
                 <select
                   value={slideCount}
                   onChange={(e) => onSlideCountChange(Number(e.target.value))}
                   aria-label="Number of slides"
-                  className="rounded-lg border border-neutral-300/80 bg-white px-2 py-1 text-xs font-medium text-neutral-700 focus:outline-none dark:border-neutral-600 dark:bg-[#212121] dark:text-neutral-200"
+                  className="rounded-lg border border-neutral-200 bg-neutral-50 px-1.5 py-1 text-xs font-medium text-neutral-700 focus:outline-none dark:border-neutral-600 dark:bg-[#212121] dark:text-neutral-200"
                 >
                   <option value={5}>5 slides</option>
                   <option value={6}>6 slides</option>
@@ -515,13 +622,13 @@ export function ChatComposer({
             )}
 
             {toolMode === 'visual' && (
-              <label className="ml-1 inline-flex shrink-0 items-center text-xs text-neutral-500 dark:text-neutral-400">
-                <span className="sr-only">Visual aspect ratio</span>
+              <label className="ml-0.5 inline-flex shrink-0 items-center text-xs text-neutral-500 dark:text-neutral-400">
+                <span className="sr-only">Image aspect ratio</span>
                 <select
                   value={visualAspectRatio}
                   onChange={(e) => onVisualAspectRatioChange(e.target.value as '1:1' | '4:3' | '16:9')}
-                  aria-label="Visual aspect ratio"
-                  className="rounded-lg border border-neutral-300/80 bg-white px-2 py-1 text-xs font-medium text-neutral-700 focus:outline-none dark:border-neutral-600 dark:bg-[#212121] dark:text-neutral-200"
+                  aria-label="Image aspect ratio"
+                  className="rounded-lg border border-neutral-200 bg-neutral-50 px-1.5 py-1 text-xs font-medium text-neutral-700 focus:outline-none dark:border-neutral-600 dark:bg-[#212121] dark:text-neutral-200"
                 >
                   <option value="4:3">4:3</option>
                   <option value="16:9">16:9</option>
@@ -531,7 +638,93 @@ export function ChatComposer({
             )}
           </div>
 
-          <div className="flex shrink-0 items-center gap-1.5">
+          {/* Right side: Chatbox Model Picker + Mic + Send */}
+          <div className="flex shrink-0 items-center gap-1">
+            <div ref={modelMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setModelMenuOpen((prev) => !prev)}
+                aria-haspopup="menu"
+                aria-expanded={modelMenuOpen}
+                aria-label={`Choose model, currently ${activeModelConfig.title}`}
+                title="Choose model & writing style"
+                className="inline-flex h-8 items-center gap-1 rounded-full px-2.5 text-xs font-medium whitespace-nowrap text-neutral-600 transition-colors hover:bg-neutral-100 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-300 dark:hover:bg-neutral-700 dark:hover:text-white"
+              >
+                <span>{activeModelConfig.shortLabel}</span>
+                <ChevronDown className="h-3.5 w-3.5 text-neutral-400" />
+              </button>
+
+              {modelMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="Model and writing style"
+                  className={`absolute right-0 z-40 w-64 overflow-hidden rounded-2xl border border-neutral-200/90 bg-white p-1.5 shadow-xl dark:border-neutral-700 dark:bg-[#2A2A2A] ${
+                    centered ? 'top-full mt-2' : 'bottom-full mb-2'
+                  }`}
+                >
+                  <p className="px-2.5 pt-1.5 pb-1 text-[11px] font-medium text-neutral-400">
+                    Model
+                  </p>
+                  {MODEL_OPTIONS.map((opt) => {
+                    const active = reasoningMode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={active}
+                        onClick={() => {
+                          onReasoningModeChange(opt.id);
+                          setModelMenuOpen(false);
+                        }}
+                        className="flex w-full items-start justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-neutral-100 dark:hover:bg-neutral-700/70"
+                      >
+                        <div>
+                          <p className="text-xs font-medium text-neutral-900 dark:text-neutral-100">
+                            {opt.title}
+                          </p>
+                          <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                            {opt.desc}
+                          </p>
+                        </div>
+                        {active && (
+                          <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-teal-700 dark:text-teal-400" />
+                        )}
+                      </button>
+                    );
+                  })}
+
+                  <div className="my-1.5 h-px bg-neutral-100 dark:bg-neutral-700" />
+
+                  <p className="px-2.5 pt-1 pb-1.5 text-[11px] font-medium text-neutral-400">
+                    Writing style
+                  </p>
+                  <div className="grid grid-cols-3 gap-1 px-1 pb-1">
+                    {(['concise', 'balanced', 'detailed'] as ResponseTone[]).map((tone) => {
+                      const active = responseTone === tone;
+                      return (
+                        <button
+                          key={tone}
+                          type="button"
+                          onClick={() => {
+                            onResponseToneChange(tone);
+                            setModelMenuOpen(false);
+                          }}
+                          className={`rounded-lg py-1.5 text-xs font-medium capitalize transition-colors ${
+                            active
+                              ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-950'
+                              : 'text-neutral-600 hover:bg-neutral-100 dark:text-neutral-300 dark:hover:bg-neutral-700'
+                          }`}
+                        >
+                          {tone}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+
             <button
               type="button"
               onClick={toggleVoiceInput}
@@ -540,7 +733,7 @@ export function ChatComposer({
               className={`flex h-8 w-8 items-center justify-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 ${
                 isListening
                   ? 'bg-red-600 text-white hover:bg-red-700'
-                  : 'text-neutral-600 hover:bg-neutral-200/80 hover:text-neutral-950 dark:text-neutral-300 dark:hover:bg-neutral-700 dark:hover:text-white'
+                  : 'text-neutral-500 hover:bg-neutral-100 hover:text-neutral-900 dark:text-neutral-300 dark:hover:bg-neutral-700 dark:hover:text-white'
               }`}
             >
               {isListening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
@@ -562,11 +755,11 @@ export function ChatComposer({
                 onClick={onSubmit}
                 disabled={!canSend}
                 aria-label="Send message"
-                title="Send message"
+                title="Send message (Enter)"
                 className={`flex h-8 w-8 items-center justify-center rounded-full transition-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 ${
                   canSend
                     ? 'bg-neutral-900 text-white hover:bg-neutral-700 dark:bg-white dark:text-neutral-950 dark:hover:bg-neutral-200'
-                    : 'cursor-not-allowed bg-neutral-300 text-neutral-500 dark:bg-neutral-700 dark:text-neutral-500'
+                    : 'cursor-not-allowed bg-neutral-200 text-neutral-400 dark:bg-neutral-700 dark:text-neutral-500'
                 }`}
               >
                 <ArrowUp className="h-4 w-4 stroke-[2.25]" />
@@ -576,7 +769,7 @@ export function ChatComposer({
         </div>
       </div>
 
-      <p className="mt-2 text-center text-[11px] text-neutral-400 dark:text-neutral-500">
+      <p className="mt-2.5 text-center text-[11px] text-neutral-400 dark:text-neutral-500">
         Luma can make mistakes. Verify important details.
       </p>
     </div>

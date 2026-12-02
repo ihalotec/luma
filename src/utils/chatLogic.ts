@@ -1,9 +1,11 @@
 import type {
+  ArtifactComment,
   Attachment,
   ChatThread,
   PromptTemplate,
   SlideDeckArtifact,
   SlideItem,
+  StudioArtifact,
   ToolMode,
 } from '../types/chat';
 
@@ -111,7 +113,9 @@ export function generateThreadTitle(prompt: string, attachments?: Attachment[], 
     case 'slides':
       return 'New Presentation';
     case 'visual':
-      return 'New Visual';
+      return 'New Image';
+    case 'html':
+      return 'New HTML Page';
     default:
       return 'New Conversation';
   }
@@ -169,6 +173,58 @@ export function filterThreads(threads: ChatThread[], query: string): ChatThread[
     if (thread.title.toLowerCase().includes(q)) return true;
     return thread.messages.some((m) => m.content.toLowerCase().includes(q));
   });
+}
+
+export function partitionThreadsByProject(
+  threads: ChatThread[],
+  validProjectIds: Set<string>
+): { byProject: Record<string, ChatThread[]>; ungrouped: ChatThread[] } {
+  const byProject: Record<string, ChatThread[]> = {};
+  const ungrouped: ChatThread[] = [];
+
+  const sorted = [...threads].sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    return b.updatedAt - a.updatedAt;
+  });
+
+  for (const thread of sorted) {
+    if (thread.projectId && validProjectIds.has(thread.projectId)) {
+      if (!byProject[thread.projectId]) byProject[thread.projectId] = [];
+      byProject[thread.projectId].push(thread);
+    } else {
+      ungrouped.push(thread);
+    }
+  }
+
+  return { byProject, ungrouped };
+}
+
+export function formatArtifactCommentsForChat(
+  artifact: StudioArtifact,
+  comments: ArtifactComment[]
+): string {
+  const open = comments.filter((c) => !c.resolved && c.body.trim().length > 0);
+  if (open.length === 0) return '';
+
+  const typeLabel =
+    artifact.type === 'slides'
+      ? 'PPT deck'
+      : artifact.type === 'visual'
+        ? 'image'
+        : artifact.type === 'html'
+          ? 'HTML page'
+          : 'document';
+
+  const lines = open.map((comment, idx) => {
+    const coords =
+      typeof comment.x === 'number' && typeof comment.y === 'number'
+        ? ` at (${Math.round(comment.x)}%, ${Math.round(comment.y)}%)`
+        : '';
+    const excerptPart = comment.excerpt ? ` — "${comment.excerpt.slice(0, 120)}"` : '';
+    return `${idx + 1}. [${comment.targetLabel}${coords}${excerptPart}]: ${comment.body.trim()}`;
+  });
+
+  return `Please update the ${typeLabel} "${artifact.title}" based on these ${open.length} review comment${open.length === 1 ? '' : 's'}:\n\n${lines.join('\n')}`;
 }
 
 export function computeDocumentStats(markdown: string): {
@@ -231,28 +287,36 @@ export const PROMPT_TEMPLATES: PromptTemplate[] = [
     prompt: 'Summarize the attached document or text below into: 1) Executive takeaway, 2) Key points, and 3) Action items with owners.\n\n',
   },
   {
-    id: 'tpl-brief',
-    command: '/doc',
-    title: 'Draft a structured document',
-    description: 'Create an editable project brief, memo, or proposal in Doc Studio',
-    toolMode: 'doc',
-    prompt: 'Write a clear, structured project brief for ',
+    id: 'tpl-visual',
+    command: '/image',
+    title: 'Create an image or diagram',
+    description: 'Design a crisp vector illustration, flowchart, or poster (.svg / .png)',
+    toolMode: 'visual',
+    prompt: 'Create a minimalist editorial vector illustration of ',
   },
   {
     id: 'tpl-ppt',
-    command: '/slides',
-    title: 'Design a presentation deck',
+    command: '/ppt',
+    title: 'Design a PPT presentation',
     description: 'Generate a 6-slide presentation ready for live preview and .pptx export',
     toolMode: 'slides',
     prompt: 'Design a clean 6-slide presentation deck about ',
   },
   {
-    id: 'tpl-visual',
-    command: '/visual',
-    title: 'Create an illustration or diagram',
-    description: 'Design a crisp vector illustration, flowchart, or poster in Visual Studio',
-    toolMode: 'visual',
-    prompt: 'Create a minimalist editorial vector illustration of ',
+    id: 'tpl-html',
+    command: '/html',
+    title: 'Build an interactive HTML page',
+    description: 'Generate a live interactive webpage, prototype, or calculator (.html)',
+    toolMode: 'html',
+    prompt: 'Build a clean, interactive single-page HTML layout for ',
+  },
+  {
+    id: 'tpl-brief',
+    command: '/doc',
+    title: 'Draft a structured document',
+    description: 'Create an editable project brief, memo, or proposal (.docx / .md)',
+    toolMode: 'doc',
+    prompt: 'Write a clear, structured project brief for ',
   },
   {
     id: 'tpl-photo',
@@ -261,14 +325,6 @@ export const PROMPT_TEMPLATES: PromptTemplate[] = [
     description: 'Extract text, numbers, or visual insights from an uploaded image',
     toolMode: 'chat',
     prompt: 'Analyze the attached image carefully. Extract all key text/details and highlight what stands out.',
-  },
-  {
-    id: 'tpl-email',
-    command: '/polish',
-    title: 'Rewrite & polish writing',
-    description: 'Improve clarity, tone, and structure without losing your voice',
-    toolMode: 'chat',
-    prompt: 'Polish the message below so it sounds natural, concise, and clear:\n\n',
   },
 ];
 

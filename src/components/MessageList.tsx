@@ -1,7 +1,9 @@
 import { useState } from 'react';
 import {
   AlertCircle,
+  ArrowUpRight,
   Check,
+  Code2,
   Copy,
   FileText,
   Image as ImageIcon,
@@ -16,6 +18,7 @@ import type { ChatMessage, StudioArtifact } from '../types/chat';
 import { computeDocumentStats, formatFileSize } from '../utils/chatLogic';
 import { sanitizeSvgMarkup, svgToDataUrl } from '../utils/svgSanitizer';
 import { MarkdownRenderer } from './MarkdownRenderer';
+import { LumaMark } from './LumaMark';
 
 interface MessageListProps {
   messages: ChatMessage[];
@@ -24,6 +27,7 @@ interface MessageListProps {
   onOpenArtifact: (artifact: StudioArtifact) => void;
   onRegenerate: (assistantMessageId: string) => void;
   onEditUserMessage: (messageId: string, nextContent: string) => void;
+  onNotify?: (message: string) => void;
 }
 
 export function MessageList({
@@ -33,6 +37,7 @@ export function MessageList({
   onOpenArtifact,
   onRegenerate,
   onEditUserMessage,
+  onNotify,
 }: MessageListProps) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [speakingId, setSpeakingId] = useState<string | null>(null);
@@ -44,6 +49,7 @@ export function MessageList({
     try {
       await navigator.clipboard.writeText(text);
       setCopiedId(id);
+      onNotify?.('Copied to clipboard');
       window.setTimeout(() => setCopiedId(null), 1800);
     } catch {
       // Clipboard blocked
@@ -66,7 +72,7 @@ export function MessageList({
   };
 
   return (
-    <div className="mx-auto w-full max-w-3xl space-y-6 px-4 pt-6 pb-8 sm:px-6">
+    <div className="mx-auto w-full max-w-[740px] space-y-7 px-4 pt-6 pb-10 sm:px-6">
       {messages.map((msg, idx) => {
         const isLast = idx === messages.length - 1;
         const isCurrentlyStreaming = isStreaming && isLast && msg.role === 'assistant';
@@ -77,7 +83,7 @@ export function MessageList({
           return (
             <div key={msg.id} className="group flex flex-col items-end">
               {isEditing ? (
-                <div className="w-full max-w-[85%] rounded-2xl border border-neutral-300 bg-white p-3 dark:border-neutral-600 dark:bg-[#2A2A2A]">
+                <div className="w-full max-w-[85%] rounded-2xl border border-neutral-300 bg-white p-3 shadow-xs dark:border-neutral-600 dark:bg-[#2A2A2A]">
                   <label htmlFor={`edit-msg-${msg.id}`} className="sr-only">
                     Edit message
                   </label>
@@ -148,7 +154,7 @@ export function MessageList({
                   )}
 
                   {msg.content && (
-                    <div className="max-w-[85%] rounded-3xl bg-[#F4F4F4] px-4 py-2.5 text-[15px] leading-relaxed whitespace-pre-wrap text-neutral-900 dark:bg-[#2F2F2F] dark:text-[#ECECEC]">
+                    <div className="max-w-[82%] rounded-[22px] bg-[#F4F4F4] px-4 py-2.5 text-[15px] leading-relaxed whitespace-pre-wrap text-neutral-900 dark:bg-[#2F2F2F] dark:text-[#ECECEC]">
                       {msg.content}
                     </div>
                   )}
@@ -182,90 +188,97 @@ export function MessageList({
           );
         }
 
-        // Assistant message
+        // Assistant message with subtle LumaMark
         return (
-          <article key={msg.id} className="group flex flex-col items-start">
-            <div className="w-full min-w-0 text-neutral-900 dark:text-[#ECECEC]">
-              {msg.error ? (
-                <div
-                  role="alert"
-                  className="flex items-start gap-3 rounded-2xl border border-red-200 bg-red-50/80 px-4 py-3 text-sm text-red-800 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-300"
-                >
-                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                  <div className="min-w-0 flex-1">
-                    <p className="font-medium">Could not complete response</p>
-                    <p className="mt-0.5 text-xs opacity-90">{msg.error}</p>
-                    <button
-                      type="button"
-                      onClick={() => onRegenerate(msg.id)}
-                      className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-red-300 bg-white px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50 dark:border-red-800 dark:bg-red-950/60 dark:text-red-200 dark:hover:bg-red-900/50"
-                    >
-                      <RotateCcw className="h-3 w-3" />
-                      <span>Try again</span>
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <>
-                  {msg.content ? (
-                    <MarkdownRenderer content={msg.content} />
-                  ) : isCurrentlyStreaming ? (
-                    <div className="flex items-center gap-2 py-2 text-sm text-neutral-500 dark:text-neutral-400">
-                      <span>Thinking...</span>
-                    </div>
-                  ) : null}
-
-                  {/* Studio Artifact Card (Document, Slide Deck, or Visual) */}
-                  {msg.artifact && (
-                    <ArtifactCard
-                      artifact={msg.artifact}
-                      isActive={activeArtifactId === msg.artifact.id}
-                      onOpen={() => onOpenArtifact(msg.artifact!)}
-                    />
-                  )}
-                </>
-              )}
+          <article key={msg.id} className="group flex items-start gap-3.5">
+            <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-neutral-200/80 bg-white text-teal-700 dark:border-neutral-700/80 dark:bg-[#262626] dark:text-teal-400">
+              <LumaMark className="h-3.5 w-3.5" />
             </div>
 
-            {/* Quiet Action Bar */}
-            {!isCurrentlyStreaming && !msg.error && msg.content && (
-              <div className="mt-2 flex items-center gap-1 text-neutral-400">
-                <button
-                  type="button"
-                  onClick={() => handleCopy(msg.id, msg.content)}
-                  aria-label="Copy response"
-                  title="Copy"
-                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs transition-colors hover:bg-neutral-100 hover:text-neutral-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:hover:bg-neutral-800 dark:hover:text-neutral-200"
-                >
-                  {copiedId === msg.id ? (
-                    <>
-                      <Check className="h-3.5 w-3.5 text-teal-700 dark:text-teal-400" />
-                      <span className="text-teal-700 dark:text-teal-400">Copied</span>
-                    </>
-                  ) : (
-                    <Copy className="h-3.5 w-3.5" />
-                  )}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onRegenerate(msg.id)}
-                  aria-label="Regenerate response"
-                  title="Regenerate"
-                  className="rounded-lg p-1.5 transition-colors hover:bg-neutral-100 hover:text-neutral-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:hover:bg-neutral-800 dark:hover:text-neutral-200"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSpeak(msg.id, msg.content)}
-                  aria-label={speakingId === msg.id ? 'Stop reading aloud' : 'Read response aloud'}
-                  title={speakingId === msg.id ? 'Stop reading' : 'Read aloud'}
-                  className="rounded-lg p-1.5 transition-colors hover:bg-neutral-100 hover:text-neutral-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:hover:bg-neutral-800 dark:hover:text-neutral-200"
-                >
-                  {speakingId === msg.id ? <VolumeX className="h-3.5 w-3.5 text-teal-700 dark:text-teal-400" /> : <Volume2 className="h-3.5 w-3.5" />}
-                </button>
+            <div className="min-w-0 flex-1">
+              <div className="w-full min-w-0 text-neutral-900 dark:text-[#ECECEC]">
+                {msg.error ? (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-3 rounded-2xl border border-red-200 bg-red-50/80 px-4 py-3 text-sm text-red-800 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-300"
+                  >
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                    <div className="min-w-0 flex-1">
+                      <p className="font-medium">Could not complete response</p>
+                      <p className="mt-0.5 text-xs opacity-90">{msg.error}</p>
+                      <button
+                        type="button"
+                        onClick={() => onRegenerate(msg.id)}
+                        className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-red-300 bg-white px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50 dark:border-red-800 dark:bg-red-950/60 dark:text-red-200 dark:hover:bg-red-900/50"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        <span>Try again</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    {msg.content ? (
+                      <MarkdownRenderer content={msg.content} />
+                    ) : isCurrentlyStreaming ? (
+                      <div className="space-y-2.5 py-1.5" aria-label="Generating response">
+                        <div className="h-3.5 w-3/4 animate-pulse rounded-md bg-neutral-200/80 dark:bg-neutral-800" />
+                        <div className="h-3.5 w-1/2 animate-pulse rounded-md bg-neutral-200/60 dark:bg-neutral-800/80" />
+                      </div>
+                    ) : null}
+
+                    {/* Studio Artifact Card (Document, Slide Deck, or Visual) */}
+                    {msg.artifact && (
+                      <ArtifactCard
+                        artifact={msg.artifact}
+                        isActive={activeArtifactId === msg.artifact.id}
+                        onOpen={() => onOpenArtifact(msg.artifact!)}
+                      />
+                    )}
+                  </>
+                )}
               </div>
-            )}
+
+              {/* Quiet Action Bar */}
+              {!isCurrentlyStreaming && !msg.error && msg.content && (
+                <div className="mt-2 flex items-center gap-0.5 text-neutral-400">
+                  <button
+                    type="button"
+                    onClick={() => handleCopy(msg.id, msg.content)}
+                    aria-label="Copy response"
+                    title="Copy"
+                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs transition-colors hover:bg-neutral-100 hover:text-neutral-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:hover:bg-neutral-800 dark:hover:text-neutral-200"
+                  >
+                    {copiedId === msg.id ? (
+                      <>
+                        <Check className="h-3.5 w-3.5 text-teal-700 dark:text-teal-400" />
+                        <span className="text-teal-700 dark:text-teal-400">Copied</span>
+                      </>
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onRegenerate(msg.id)}
+                    aria-label="Regenerate response"
+                    title="Regenerate"
+                    className="rounded-lg p-1.5 transition-colors hover:bg-neutral-100 hover:text-neutral-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:hover:bg-neutral-800 dark:hover:text-neutral-200"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSpeak(msg.id, msg.content)}
+                    aria-label={speakingId === msg.id ? 'Stop reading aloud' : 'Read response aloud'}
+                    title={speakingId === msg.id ? 'Stop reading' : 'Read aloud'}
+                    className="rounded-lg p-1.5 transition-colors hover:bg-neutral-100 hover:text-neutral-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:hover:bg-neutral-800 dark:hover:text-neutral-200"
+                  >
+                    {speakingId === msg.id ? <VolumeX className="h-3.5 w-3.5 text-teal-700 dark:text-teal-400" /> : <Volume2 className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
+              )}
+            </div>
           </article>
         );
       })}
@@ -308,13 +321,16 @@ function ArtifactCard({
   isActive: boolean;
   onOpen: () => void;
 }) {
+  const openComments = (artifact.comments ?? []).filter((c) => !c.resolved).length;
+  const commentSuffix = openComments > 0 ? ` · ${openComments} comment${openComments === 1 ? '' : 's'}` : '';
+
   if (artifact.type === 'visual') {
     const safeSvg = sanitizeSvgMarkup(artifact.svgMarkup, artifact.aspectRatio);
     return (
       <button
         type="button"
         onClick={onOpen}
-        aria-label={`Open visual ${artifact.title} in Visual Studio`}
+        aria-label={`Open image ${artifact.title} in Image Studio`}
         className={`mt-4 flex w-full max-w-sm flex-col overflow-hidden rounded-2xl border text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 ${
           isActive
             ? 'border-teal-700/70 bg-neutral-50 dark:border-teal-400/60 dark:bg-[#2A2A2A]'
@@ -335,10 +351,12 @@ function ArtifactCard({
             </p>
             <p className="mt-0.5 text-xs text-neutral-500 dark:text-neutral-400">
               {artifact.style} · {artifact.aspectRatio}
+              {commentSuffix}
             </p>
           </div>
-          <span className="shrink-0 text-xs font-medium text-teal-700 dark:text-teal-400">
-            Open studio
+          <span className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-teal-700 dark:text-teal-400">
+            <span>{isActive ? 'Viewing' : 'Open'}</span>
+            {!isActive && <ArrowUpRight className="h-3.5 w-3.5" />}
           </span>
         </div>
       </button>
@@ -347,20 +365,29 @@ function ArtifactCard({
 
   const meta =
     artifact.type === 'slides'
-      ? `${artifact.slides.length} slides · PowerPoint ready`
-      : `${computeDocumentStats(artifact.content).words} words · ${artifact.category}`;
+      ? `${artifact.slides.length} slides · PPT ready${commentSuffix}`
+      : artifact.type === 'html'
+        ? `${artifact.subtitle || 'Interactive HTML · Live preview'}${commentSuffix}`
+        : `${computeDocumentStats(artifact.content).words} words · ${artifact.category}${commentSuffix}`;
 
-  const Icon = artifact.type === 'slides' ? Presentation : artifact.type === 'document' ? FileText : ImageIcon;
+  const Icon =
+    artifact.type === 'slides'
+      ? Presentation
+      : artifact.type === 'html'
+        ? Code2
+        : artifact.type === 'document'
+          ? FileText
+          : ImageIcon;
 
   return (
     <button
       type="button"
       onClick={onOpen}
       aria-label={`Open ${artifact.title} in studio`}
-      className={`mt-4 flex w-full max-w-lg items-center justify-between gap-4 rounded-2xl border px-4 py-3.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 ${
+      className={`mt-4 flex w-full max-w-lg items-center justify-between gap-4 rounded-2xl border px-4 py-3.5 text-left transition-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 ${
         isActive
-          ? 'border-teal-700/70 bg-neutral-50 dark:border-teal-400/60 dark:bg-[#2A2A2A]'
-          : 'border-neutral-200 bg-white hover:border-neutral-300 dark:border-neutral-700 dark:bg-[#262626] dark:hover:border-neutral-600'
+          ? 'border-teal-700/70 bg-neutral-50 shadow-xs dark:border-teal-400/60 dark:bg-[#2A2A2A]'
+          : 'border-neutral-200 bg-white hover:border-neutral-300 hover:bg-neutral-50/70 dark:border-neutral-700 dark:bg-[#262626] dark:hover:border-neutral-600 dark:hover:bg-[#2B2B2B]'
       }`}
     >
       <div className="flex min-w-0 items-center gap-3.5">
@@ -376,8 +403,9 @@ function ArtifactCard({
           </p>
         </div>
       </div>
-      <span className="shrink-0 text-xs font-medium whitespace-nowrap text-teal-700 dark:text-teal-400">
-        {isActive ? 'Viewing' : 'Open'}
+      <span className="inline-flex shrink-0 items-center gap-1 text-xs font-medium whitespace-nowrap text-teal-700 dark:text-teal-400">
+        <span>{isActive ? 'Viewing' : 'Open'}</span>
+        {!isActive && <ArrowUpRight className="h-3.5 w-3.5" />}
       </span>
     </button>
   );

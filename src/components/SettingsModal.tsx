@@ -82,28 +82,34 @@ export function SettingsModal({
             </div>
           </div>
 
-          {/* Reasoning Speed */}
+          {/* Default Model */}
           <div className="flex items-center justify-between gap-4">
             <div>
-              <p className="font-medium text-neutral-900 dark:text-neutral-100">Response speed</p>
+              <p className="font-medium text-neutral-900 dark:text-neutral-100">Default model</p>
               <p className="text-xs text-neutral-500 dark:text-neutral-400">
-                Fast for everyday answers, Deep for multi-step analysis
+                Instant for speed, Auto for everyday tasks, Thinking for deeper analysis
               </p>
             </div>
             <div className="flex rounded-lg bg-neutral-100 p-1 dark:bg-neutral-800">
-              {(['fast', 'deep'] as ReasoningMode[]).map((mode) => (
+              {(
+                [
+                  { id: 'instant' as ReasoningMode, label: 'Instant' },
+                  { id: 'fast' as ReasoningMode, label: 'Auto' },
+                  { id: 'deep' as ReasoningMode, label: 'Thinking' },
+                ]
+              ).map((mode) => (
                 <button
-                  key={mode}
+                  key={mode.id}
                   type="button"
-                  onClick={() => onUpdateSettings({ reasoningMode: mode })}
-                  aria-pressed={settings.reasoningMode === mode}
-                  className={`rounded-md px-3 py-1 text-xs font-medium capitalize transition-colors ${
-                    settings.reasoningMode === mode
+                  onClick={() => onUpdateSettings({ reasoningMode: mode.id })}
+                  aria-pressed={settings.reasoningMode === mode.id}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                    settings.reasoningMode === mode.id
                       ? 'bg-white text-neutral-900 shadow-xs dark:bg-[#323232] dark:text-white'
                       : 'text-neutral-600 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-white'
                   }`}
                 >
-                  {mode}
+                  {mode.label}
                 </button>
               ))}
             </div>

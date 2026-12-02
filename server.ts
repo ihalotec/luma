@@ -11,7 +11,36 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
-const MODEL_NAME = 'gemini-4-hydrogen';
+const DEFAULT_MODEL = 'gemini-4-hydrogen';
+const INSTANT_MODEL = 'gemini-3.1-flash-lite';
+
+function resolveChatModelConfig(reasoningMode?: string): {
+  model: string;
+  thinkingLevel: ThinkingLevel;
+} {
+  if (reasoningMode === 'instant') {
+    return { model: INSTANT_MODEL, thinkingLevel: ThinkingLevel.MINIMAL };
+  }
+  if (reasoningMode === 'deep') {
+    return { model: DEFAULT_MODEL, thinkingLevel: ThinkingLevel.HIGH };
+  }
+  return { model: DEFAULT_MODEL, thinkingLevel: ThinkingLevel.LOW };
+}
+
+function sanitizeGeneratedHtml(rawHtml: string): string {
+  const trimmed = rawHtml.trim();
+  const stripped = trimmed
+    .replace(/<base\b[^>]*>/gi, '')
+    .replace(/<meta[^>]+http-equiv\s*=\s*["']?refresh["']?[^>]*>/gi, '');
+
+  if (!stripped) {
+    return '<!doctype html><html lang="en"><body><p>Empty HTML document.</p></body></html>';
+  }
+  if (!/<html[\s>]/i.test(stripped)) {
+    return `<!doctype html><html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" /></head><body>${stripped}</body></html>`;
+  }
+  return stripped;
+}
 
 const ALLOWED_MIME_TYPES = new Set([
   'image/png',
@@ -86,7 +115,9 @@ interface IncomingMessage {
   attachments?: IncomingAttachment[];
 }
 
-function buildPartsFromMessage(msg: IncomingMessage): Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> {
+function buildPartsFromMessage(
+  msg: IncomingMessage
+): Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> {
   const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
 
   if (Array.isArray(msg.attachments)) {
@@ -100,7 +131,6 @@ function buildPartsFromMessage(msg: IncomingMessage): Array<{ text: string } | {
           text: `[Attached file: ${String(att.name || 'document').slice(0, 120)}]\n${safeText}`,
         });
       } else if (att.base64Data && typeof att.base64Data === 'string') {
-        // Bound base64 payload (~13.5MB max base64 string for ~10MB file)
         if (att.base64Data.length <= 14_000_000) {
           parts.push({
             inlineData: {
@@ -146,7 +176,7 @@ export function createApp() {
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
-      model: MODEL_NAME,
+      model: DEFAULT_MODEL,
       configured: Boolean(process.env.GEMINI_API_KEY?.trim()),
     });
   });
@@ -187,11 +217,11 @@ export function createApp() {
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
 
-    const thinkingLevel = reasoningMode === 'deep' ? ThinkingLevel.HIGH : ThinkingLevel.LOW;
+    const { model, thinkingLevel } = resolveChatModelConfig(reasoningMode);
 
     try {
       const stream = await ai.models.generateContentStream({
-        model: MODEL_NAME,
+        model,
         contents,
         config: {
           systemInstruction: buildSystemInstruction(responseTone, customInstructions),
@@ -235,13 +265,13 @@ export function createApp() {
       const userParts = buildPartsFromMessage({
         role: 'user',
         content: existingContent
-          ? `Refine the following document according to this instruction: "${String(refinementInstruction || promptText).slice(0, 1000)}"\n\nExisting document:\n${String(existingContent).slice(0, 24000)}`
+          ? `Refine the following document according to this instruction:\n${String(refinementInstruction || promptText).slice(0, 4000)}\n\nExisting document:\n${String(existingContent).slice(0, 24000)}`
           : `Write a complete, polished, publication-ready document for the following request:\n${promptText}`,
         attachments: Array.isArray(attachments) ? attachments : [],
       });
 
       const response = await ai.models.generateContent({
-        model: MODEL_NAME,
+        model: DEFAULT_MODEL,
         contents: [{ role: 'user', parts: userParts }],
         config: {
           systemInstruction:
@@ -252,9 +282,18 @@ export function createApp() {
             properties: {
               title: { type: Type.STRING, description: 'Clear document title' },
               subtitle: { type: Type.STRING, description: 'Short 1-line subtitle or metadata line' },
-              category: { type: Type.STRING, description: 'Short document type such as Brief, Memo, Report, Guide, or Proposal' },
-              summary: { type: Type.STRING, description: 'One concise sentence summarizing the document for the chat thread' },
-              content: { type: Type.STRING, description: 'Full document body in clean Markdown (do not repeat the main title as H1)' },
+              category: {
+                type: Type.STRING,
+                description: 'Short document type such as Brief, Memo, Report, Guide, or Proposal',
+              },
+              summary: {
+                type: Type.STRING,
+                description: 'One concise sentence summarizing the document or what changed',
+              },
+              content: {
+                type: Type.STRING,
+                description: 'Full document body in clean Markdown (do not repeat the main title as H1)',
+              },
             },
             required: ['title', 'subtitle', 'category', 'summary', 'content'],
           },
@@ -276,27 +315,33 @@ export function createApp() {
     }
   });
 
-  // Structured Presentation / PPT Deck Designer
+  // Structured Presentation / PPT Deck Designer & Refiner
   app.post('/api/tools/slides', async (req, res) => {
-    const { prompt, slideCount, theme, attachments } = req.body ?? {};
+    const { prompt, slideCount, theme, attachments, existingSlides, refinementInstruction } =
+      req.body ?? {};
     const promptText = typeof prompt === 'string' ? prompt.trim().slice(0, 8000) : '';
     const targetSlides = Math.min(10, Math.max(4, Number(slideCount) || 6));
 
-    if (!promptText) {
+    if (!promptText && !refinementInstruction) {
       res.status(400).json({ error: 'Please describe the presentation topic.' });
       return;
     }
 
     try {
       const ai = getAiClient();
+      const requestBody =
+        existingSlides && refinementInstruction
+          ? `Revise the following presentation deck to address every review comment cleanly while keeping strong visual variety:\n\nReview comments:\n${String(refinementInstruction).slice(0, 4000)}\n\nCurrent slides JSON:\n${JSON.stringify(existingSlides).slice(0, 24000)}`
+          : `Design a crisp, executive-ready ${targetSlides}-slide presentation deck about:\n${promptText}`;
+
       const userParts = buildPartsFromMessage({
         role: 'user',
-        content: `Design a crisp, executive-ready ${targetSlides}-slide presentation deck about:\n${promptText}`,
+        content: requestBody,
         attachments: Array.isArray(attachments) ? attachments : [],
       });
 
       const response = await ai.models.generateContent({
-        model: MODEL_NAME,
+        model: DEFAULT_MODEL,
         contents: [{ role: 'user', parts: userParts }],
         config: {
           systemInstruction:
@@ -364,10 +409,16 @@ export function createApp() {
       const slides = Array.isArray(parsed.slides)
         ? parsed.slides.slice(0, 12).map((s: Record<string, unknown>, idx: number) => ({
             id: `slide-${Date.now()}-${idx}`,
-            layout: validLayouts.has(String(s.layout)) ? String(s.layout) : idx === 0 ? 'title' : 'bullets',
+            layout: validLayouts.has(String(s.layout))
+              ? String(s.layout)
+              : idx === 0
+                ? 'title'
+                : 'bullets',
             title: String(s.title || `Slide ${idx + 1}`).slice(0, 120),
             subtitle: s.subtitle ? String(s.subtitle).slice(0, 180) : undefined,
-            bullets: Array.isArray(s.bullets) ? s.bullets.slice(0, 6).map((b) => String(b).slice(0, 180)) : undefined,
+            bullets: Array.isArray(s.bullets)
+              ? s.bullets.slice(0, 6).map((b) => String(b).slice(0, 180))
+              : undefined,
             rightTitle: s.rightTitle ? String(s.rightTitle).slice(0, 80) : undefined,
             rightBullets: Array.isArray(s.rightBullets)
               ? s.rightBullets.slice(0, 6).map((b) => String(b).slice(0, 180))
@@ -388,7 +439,7 @@ export function createApp() {
       res.json({
         title: String(parsed.title || 'Presentation Deck').slice(0, 140),
         subtitle: String(parsed.subtitle || '').slice(0, 200),
-        summary: String(parsed.summary || 'Your slide deck is ready in Slides Studio.'),
+        summary: String(parsed.summary || 'Your PPT deck is ready in Slides Studio.'),
         theme: chosenTheme,
         slides,
       });
@@ -400,28 +451,33 @@ export function createApp() {
 
   // Visual / Vector Artwork & Diagram Studio
   app.post('/api/tools/visual', async (req, res) => {
-    const { prompt, style, aspectRatio } = req.body ?? {};
+    const { prompt, style, aspectRatio, existingSvg, refinementInstruction } = req.body ?? {};
     const promptText = typeof prompt === 'string' ? prompt.trim().slice(0, 4000) : '';
     const validRatios = new Set(['1:1', '16:9', '4:3']);
     const ratio = (validRatios.has(aspectRatio) ? aspectRatio : '4:3') as '1:1' | '16:9' | '4:3';
-    const chosenStyle = typeof style === 'string' && style.trim() ? style.trim().slice(0, 60) : 'Editorial Vector';
+    const chosenStyle =
+      typeof style === 'string' && style.trim() ? style.trim().slice(0, 60) : 'Editorial Vector';
 
-    if (!promptText) {
-      res.status(400).json({ error: 'Please describe the visual, illustration, or diagram to create.' });
+    if (!promptText && !refinementInstruction) {
+      res.status(400).json({ error: 'Please describe the image, illustration, or diagram to create.' });
       return;
     }
 
     const viewBox =
       ratio === '1:1' ? '0 0 800 800' : ratio === '16:9' ? '0 0 1200 675' : '0 0 960 720';
 
+    const contentPrompt =
+      existingSvg && refinementInstruction
+        ? `Update this SVG visual (${chosenStyle} style, viewBox="${viewBox}") to address these review annotations:\n${String(refinementInstruction).slice(0, 4000)}\n\nOriginal request: ${promptText}\n\nExisting SVG:\n${String(existingSvg).slice(0, 18000)}`
+        : `Design a rich, art-directed SVG visual (${chosenStyle} style, viewBox="${viewBox}") for: ${promptText}`;
+
     try {
       const ai = getAiClient();
       const response = await ai.models.generateContent({
-        model: MODEL_NAME,
-        contents: `Design a rich, art-directed SVG visual (${chosenStyle} style, viewBox="${viewBox}") for: ${promptText}`,
+        model: DEFAULT_MODEL,
+        contents: contentPrompt,
         config: {
-          systemInstruction:
-            `You are a senior visual designer and illustrator crafting clean, refined SVG artwork and diagrams. Produce valid, self-contained <svg xmlns="http://www.w3.org/2000/svg" viewBox="${viewBox}"> markup with layered gradients, geometric composition, balanced whitespace, and cohesive color harmony (4-5 colors). NEVER include <script>, <foreignObject>, external URLs, or event handlers. Ensure all text fits cleanly inside the viewBox without clipping.`,
+          systemInstruction: `You are a senior visual designer and illustrator crafting clean, refined SVG artwork and diagrams. Produce valid, self-contained <svg xmlns="http://www.w3.org/2000/svg" viewBox="${viewBox}"> markup with layered gradients, geometric composition, balanced whitespace, and cohesive color harmony (4-5 colors). NEVER include <script>, <foreignObject>, external URLs, or event handlers. Ensure all text fits cleanly inside the viewBox without clipping.`,
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -454,12 +510,72 @@ export function createApp() {
         : ['#F5F5F4', '#0F766E', '#171717'];
 
       res.json({
-        title: String(parsed.title || 'Generated Visual').slice(0, 100),
-        summary: String(parsed.summary || 'Your visual is ready in Visual Studio.'),
+        title: String(parsed.title || 'Generated Image').slice(0, 100),
+        summary: String(parsed.summary || 'Your image is ready in Image Studio.'),
         style: chosenStyle,
         aspectRatio: ratio,
         palette,
         svgMarkup: safeSvg,
+      });
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // Interactive HTML Page / Prototype Builder & Refiner
+  app.post('/api/tools/html', async (req, res) => {
+    const { prompt, existingHtml, refinementInstruction, attachments } = req.body ?? {};
+    const promptText = typeof prompt === 'string' ? prompt.trim().slice(0, 8000) : '';
+
+    if (!promptText && !refinementInstruction) {
+      res.status(400).json({ error: 'Please describe the HTML page or prototype you want to build.' });
+      return;
+    }
+
+    try {
+      const ai = getAiClient();
+      const requestBody =
+        existingHtml && refinementInstruction
+          ? `Revise the following single-file HTML page to address every review comment cleanly:\n\nReview comments:\n${String(refinementInstruction).slice(0, 4000)}\n\nExisting HTML:\n${String(existingHtml).slice(0, 30000)}`
+          : `Build a polished, responsive, self-contained single-file HTML5 document (with inline <style> and optional vanilla <script> interactivity) for:\n${promptText}`;
+
+      const userParts = buildPartsFromMessage({
+        role: 'user',
+        content: requestBody,
+        attachments: Array.isArray(attachments) ? attachments : [],
+      });
+
+      const response = await ai.models.generateContent({
+        model: DEFAULT_MODEL,
+        contents: [{ role: 'user', parts: userParts }],
+        config: {
+          systemInstruction:
+            'You are a senior frontend designer creating clean, responsive, self-contained HTML5 prototypes, landing cards, interactive tools, and visual pages. Use crisp typography, generous whitespace, modern CSS inside <style>, and lightweight vanilla JS inside <script> when interactivity helps. Do NOT rely on external CDN scripts or broken external image URLs. Never include <base> tags or meta-refresh redirects.',
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              title: { type: Type.STRING, description: 'Short descriptive page title' },
+              subtitle: { type: Type.STRING, description: 'Brief 1-line description of what this HTML page does' },
+              summary: { type: Type.STRING, description: 'One concise sentence for the chat thread' },
+              html: {
+                type: Type.STRING,
+                description: 'Complete self-contained <!doctype html> document with inline CSS and optional JS',
+              },
+            },
+            required: ['title', 'subtitle', 'summary', 'html'],
+          },
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        },
+      });
+
+      const parsed = JSON.parse((response.text ?? '{}').trim());
+      res.json({
+        title: String(parsed.title || 'HTML Prototype').slice(0, 140),
+        subtitle: String(parsed.subtitle || 'Interactive single-file HTML').slice(0, 200),
+        summary: String(parsed.summary || 'Your HTML page is ready in HTML Studio.'),
+        html: sanitizeGeneratedHtml(String(parsed.html || '')),
       });
     } catch (err) {
       const formatted = formatApiError(err);

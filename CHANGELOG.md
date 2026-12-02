@@ -14,7 +14,7 @@ All notable changes to **Luma** are documented in this file.
 - **Automated Unit Tests**: Added `node:test` suites covering chat state logic, attachment validation, thread grouping, slash commands, slide reordering, and SVG security sanitization.
 
 ### Refined
-- Auto-collapse sidebar when opening Split Studio Canvas or transitioning to mobile viewports so Chat and Studio share the viewport without crowding.
-- Enforced single-row composer toolbar with right-pinned dictation and send buttons across split-pane widths.
-- Removed duplicate sidebar wordmark so branding appears cleanly once in the workspace header.
-- Adjusted Visual Studio editorial arch footer spacing for clean caption legibility.
+- Auto-collapse sidebar to a compact desktop mini icon rail when opening Studio or manually collapsing, preserving instant access to Expand, New Chat, Search, Tools, Theme, and Settings.
+- Added drag-to-resize Studio split handle (34%–68%, keyboard arrows + double-click reset) and removed the redundant header Studio toggle button so Studio opens cleanly from artifact clicks and closes via its close button.
+- Upgraded composer with clipboard screenshot paste, full-window file drop overlay, keyboard-hinted slash template popover, and elevated ChatGPT-style floating card surface.
+- Added ChatGPT-style header mode/style menu (`Luma · Fast / Deep`), active thread title indicator, assistant LumaMark glyph, shimmer streaming state, floating scroll-to-bottom jump button, toast feedback, slide layout switcher, and visual style presets.

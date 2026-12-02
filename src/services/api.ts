@@ -2,9 +2,11 @@ import type {
   Attachment,
   ChatMessage,
   DocumentArtifact,
+  HtmlArtifact,
   ReasoningMode,
   ResponseTone,
   SlideDeckArtifact,
+  SlideItem,
   SlideThemeId,
   VisualArtifact,
 } from '../types/chat';
@@ -145,6 +147,8 @@ export async function generateSlidesTool(params: {
   prompt: string;
   slideCount?: number;
   theme?: SlideThemeId;
+  existingSlides?: SlideItem[];
+  refinementInstruction?: string;
   attachments?: Attachment[];
   signal?: AbortSignal;
 }): Promise<{ summary: string; artifact: SlideDeckArtifact }> {
@@ -156,6 +160,8 @@ export async function generateSlidesTool(params: {
       prompt: params.prompt,
       slideCount: params.slideCount,
       theme: params.theme,
+      existingSlides: params.existingSlides,
+      refinementInstruction: params.refinementInstruction,
       attachments: serializeAttachments(params.attachments),
     }),
   });
@@ -183,6 +189,8 @@ export async function generateVisualTool(params: {
   prompt: string;
   style?: string;
   aspectRatio?: '1:1' | '16:9' | '4:3';
+  existingSvg?: string;
+  refinementInstruction?: string;
   signal?: AbortSignal;
 }): Promise<{ summary: string; artifact: VisualArtifact }> {
   const response = await fetch('/api/tools/visual', {
@@ -193,12 +201,14 @@ export async function generateVisualTool(params: {
       prompt: params.prompt,
       style: params.style,
       aspectRatio: params.aspectRatio,
+      existingSvg: params.existingSvg,
+      refinementInstruction: params.refinementInstruction,
     }),
   });
 
   const payload = await response.json();
   if (!response.ok) {
-    throw new Error(payload?.error || `Visual generation failed (${response.status}).`);
+    throw new Error(payload?.error || `Image generation failed (${response.status}).`);
   }
 
   return {
@@ -212,6 +222,43 @@ export async function generateVisualTool(params: {
       aspectRatio: payload.aspectRatio,
       palette: payload.palette,
       svgMarkup: payload.svgMarkup,
+      updatedAt: Date.now(),
+    },
+  };
+}
+
+export async function generateHtmlTool(params: {
+  prompt: string;
+  existingHtml?: string;
+  refinementInstruction?: string;
+  attachments?: Attachment[];
+  signal?: AbortSignal;
+}): Promise<{ summary: string; artifact: HtmlArtifact }> {
+  const response = await fetch('/api/tools/html', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal: params.signal,
+    body: JSON.stringify({
+      prompt: params.prompt,
+      existingHtml: params.existingHtml,
+      refinementInstruction: params.refinementInstruction,
+      attachments: serializeAttachments(params.attachments),
+    }),
+  });
+
+  const payload = await response.json();
+  if (!response.ok) {
+    throw new Error(payload?.error || `HTML generation failed (${response.status}).`);
+  }
+
+  return {
+    summary: payload.summary,
+    artifact: {
+      id: `html-${Date.now()}`,
+      type: 'html',
+      title: payload.title,
+      subtitle: payload.subtitle,
+      html: payload.html,
       updatedAt: Date.now(),
     },
   };

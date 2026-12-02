@@ -1,6 +1,12 @@
 import PptxGenJS from 'pptxgenjs';
 import { Document, HeadingLevel, Packer, Paragraph, TextRun } from 'docx';
-import type { DocumentArtifact, SlideDeckArtifact, SlideThemeId, VisualArtifact } from '../types/chat';
+import type {
+  DocumentArtifact,
+  HtmlArtifact,
+  SlideDeckArtifact,
+  SlideThemeId,
+  VisualArtifact,
+} from '../types/chat';
 import { getAspectDimensions, sanitizeSvgMarkup, svgToDataUrl } from './svgSanitizer';
 
 export interface SlideThemePalette {
@@ -435,4 +441,9 @@ export async function exportVisualToPng(visual: VisualArtifact): Promise<void> {
   const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
   if (!blob) throw new Error('Failed to encode PNG.');
   triggerBlobDownload(blob, `${sanitizeFilename(visual.title, 'visual')}.png`);
+}
+
+export function exportHtmlArtifact(htmlArt: HtmlArtifact): void {
+  const blob = new Blob([htmlArt.html], { type: 'text/html;charset=utf-8' });
+  triggerBlobDownload(blob, `${sanitizeFilename(htmlArt.title, 'page')}.html`);
 }

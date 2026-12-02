@@ -1,12 +1,22 @@
-export type ToolMode = 'chat' | 'doc' | 'slides' | 'visual';
+export type ToolMode = 'chat' | 'visual' | 'slides' | 'html' | 'doc';
 
-export type ReasoningMode = 'fast' | 'deep';
+export type ReasoningMode = 'instant' | 'fast' | 'deep';
 
 export type ResponseTone = 'concise' | 'balanced' | 'detailed';
 
 export type SlideThemeId = 'editorial' | 'executive' | 'minimal' | 'warm';
 
 export type SlideLayout = 'title' | 'bullets' | 'two-column' | 'metrics' | 'quote' | 'closing';
+
+export type ProjectColor = 'teal' | 'amber' | 'slate' | 'rose' | 'indigo';
+
+export interface ProjectFolder {
+  id: string;
+  name: string;
+  color: ProjectColor;
+  createdAt: number;
+  instructions?: string;
+}
 
 export interface Attachment {
   id: string;
@@ -22,6 +32,24 @@ export interface Attachment {
   textContent?: string;
 }
 
+export interface ArtifactComment {
+  id: string;
+  /** Percentage coordinate (0-100) for canvas pin annotations */
+  x?: number;
+  y?: number;
+  /** Slide index when annotating a PPT deck */
+  slideIndex?: number;
+  /** Short reference label such as "Slide 2", "Pin #1", or "Selected text" */
+  targetLabel: string;
+  /** Optional quoted text snippet */
+  excerpt?: string;
+  /** User review comment */
+  body: string;
+  createdAt: number;
+  /** True once sent into the chat thread */
+  resolved?: boolean;
+}
+
 export interface DocumentArtifact {
   id: string;
   type: 'document';
@@ -29,6 +57,7 @@ export interface DocumentArtifact {
   subtitle: string;
   category: string;
   content: string;
+  comments?: ArtifactComment[];
   updatedAt: number;
 }
 
@@ -59,6 +88,7 @@ export interface SlideDeckArtifact {
   subtitle: string;
   theme: SlideThemeId;
   slides: SlideItem[];
+  comments?: ArtifactComment[];
   updatedAt: number;
 }
 
@@ -71,10 +101,25 @@ export interface VisualArtifact {
   aspectRatio: '1:1' | '16:9' | '4:3';
   svgMarkup: string;
   palette: string[];
+  comments?: ArtifactComment[];
   updatedAt: number;
 }
 
-export type StudioArtifact = DocumentArtifact | SlideDeckArtifact | VisualArtifact;
+export interface HtmlArtifact {
+  id: string;
+  type: 'html';
+  title: string;
+  subtitle: string;
+  html: string;
+  comments?: ArtifactComment[];
+  updatedAt: number;
+}
+
+export type StudioArtifact =
+  | DocumentArtifact
+  | SlideDeckArtifact
+  | VisualArtifact
+  | HtmlArtifact;
 
 export interface ChatMessage {
   id: string;
@@ -90,6 +135,7 @@ export interface ChatMessage {
 export interface ChatThread {
   id: string;
   title: string;
+  projectId?: string | null;
   createdAt: number;
   updatedAt: number;
   pinned: boolean;

@@ -1,20 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUpRight,
+  Check,
+  ChevronDown,
   EyeOff,
   FileText,
   Image as ImageIcon,
-  LayoutPanelLeft,
   PanelLeftOpen,
   Paperclip,
   Plus,
   Presentation,
-  Zap,
+  Upload,
 } from 'lucide-react';
 import type {
   Attachment,
   ChatMessage,
   ChatThread,
   DocumentArtifact,
+  ReasoningMode,
+  ResponseTone,
   StudioArtifact,
   ToolMode,
   UserSettings,
@@ -29,13 +34,19 @@ import {
   streamChatCompletion,
 } from './services/api';
 import { Sidebar } from './components/Sidebar';
-import { ChatComposer } from './components/ChatComposer';
+import { ChatComposer, filesToAttachments } from './components/ChatComposer';
 import { MessageList } from './components/MessageList';
 import { StudioPanel } from './components/StudioPanel';
 import { SettingsModal } from './components/SettingsModal';
+import { LumaMark } from './components/LumaMark';
 
 const STORAGE_THREADS_KEY = 'luma_workspace_threads_v1';
 const STORAGE_SETTINGS_KEY = 'luma_workspace_settings_v1';
+const STORAGE_STUDIO_WIDTH_KEY = 'luma_studio_width_v1';
+
+const DEFAULT_STUDIO_WIDTH = 52;
+const MIN_STUDIO_WIDTH = 34;
+const MAX_STUDIO_WIDTH = 68;
 
 const DEFAULT_SETTINGS: UserSettings = {
   theme: 'light',
@@ -66,18 +77,32 @@ function loadInitialSettings(): UserSettings {
   }
 }
 
+function loadInitialStudioWidth(): number {
+  try {
+    const raw = Number(window.localStorage.getItem(STORAGE_STUDIO_WIDTH_KEY));
+    if (Number.isFinite(raw) && raw >= MIN_STUDIO_WIDTH && raw <= MAX_STUDIO_WIDTH) {
+      return raw;
+    }
+  } catch {
+    // Ignore
+  }
+  return DEFAULT_STUDIO_WIDTH;
+}
+
 const STARTER_ACTIONS: Array<{
   title: string;
   subtitle: string;
   toolMode: ToolMode;
   prompt: string;
+  opensFilePicker?: boolean;
   icon: typeof FileText;
 }> = [
   {
     title: 'Analyze photo or doc',
     subtitle: 'Summarize PDFs, receipts, notes, or screenshots',
     toolMode: 'chat',
-    prompt: 'Summarize the key points and action items from ',
+    prompt: 'Summarize the key points and action items from the attached file.',
+    opensFilePicker: true,
     icon: Paperclip,
   },
   {
@@ -114,6 +139,7 @@ export default function App() {
     typeof window !== 'undefined' ? window.innerWidth >= 768 : true
   );
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [modeMenuOpen, setModeMenuOpen] = useState(false);
 
   const [composerValue, setComposerValue] = useState('');
   const [toolMode, setToolMode] = useState<ToolMode>('chat');
@@ -122,12 +148,34 @@ export default function App() {
   const [attachments, setAttachments] = useState<Attachment[]>([]);
 
   const [activeArtifactId, setActiveArtifactId] = useState<string | null>(null);
+  const [studioWidthPercent, setStudioWidthPercent] = useState<number>(loadInitialStudioWidth);
+  const [isResizingStudio, setIsResizingStudio] = useState(false);
+
   const [isBusy, setIsBusy] = useState(false);
   const [isRefiningStudio, setIsRefiningStudio] = useState(false);
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [isWindowDraggingFile, setIsWindowDraggingFile] = useState(false);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const messagesScrollRef = useRef<HTMLDivElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
+  const modeMenuRef = useRef<HTMLDivElement | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const notify = useCallback((message: string) => {
+    setToastMessage(message);
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMessage(null);
+      toastTimerRef.current = null;
+    }, 2200);
+  }, []);
 
   // Sync dark mode class on <html>
   useEffect(() => {
@@ -138,6 +186,25 @@ export default function App() {
       root.classList.remove('dark');
     }
   }, [settings.theme]);
+
+  // Close mode dropdown on outside click or Escape
+  useEffect(() => {
+    if (!modeMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (modeMenuRef.current && !modeMenuRef.current.contains(e.target as Node)) {
+        setModeMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setModeMenuOpen(false);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [modeMenuOpen]);
 
   // Persist threads (strip large base64 data to avoid exceeding localStorage quota)
   useEffect(() => {
@@ -171,14 +238,14 @@ export default function App() {
     return () => mq.removeEventListener('change', onChange);
   }, []);
 
-  // Auto-collapse sidebar when Split Studio opens so Chat and Studio share full viewport cleanly
+  // Auto-collapse sidebar to mini icon rail when Studio opens so Chat and Studio share space cleanly
   useEffect(() => {
     if (activeArtifactId) {
       setSidebarOpen(false);
     }
   }, [activeArtifactId]);
 
-  // Persist settings
+  // Persist settings & studio width
   useEffect(() => {
     try {
       window.localStorage.setItem(STORAGE_SETTINGS_KEY, JSON.stringify(settings));
@@ -186,6 +253,14 @@ export default function App() {
       // Ignore storage error
     }
   }, [settings]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_STUDIO_WIDTH_KEY, String(Math.round(studioWidthPercent)));
+    } catch {
+      // Ignore storage error
+    }
+  }, [studioWidthPercent]);
 
   const activeThread = useMemo(
     () => (isTemporaryMode ? null : threads.find((t) => t.id === activeThreadId) ?? null),
@@ -205,19 +280,55 @@ export default function App() {
     return null;
   }, [activeArtifactId, currentMessages]);
 
-  const latestThreadArtifact: StudioArtifact | null = useMemo(() => {
-    for (let i = currentMessages.length - 1; i >= 0; i -= 1) {
-      if (currentMessages[i].artifact) {
-        return currentMessages[i].artifact ?? null;
-      }
+  // Drag-to-resize Studio panel
+  const handleStartStudioResize = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsResizingStudio(true);
+
+    const onPointerMove = (moveEvent: PointerEvent) => {
+      const container = splitContainerRef.current;
+      if (!container) return;
+      const rect = container.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const rawPercent = ((rect.right - moveEvent.clientX) / rect.width) * 100;
+      const clamped = Math.min(MAX_STUDIO_WIDTH, Math.max(MIN_STUDIO_WIDTH, rawPercent));
+      setStudioWidthPercent(clamped);
+    };
+
+    const onPointerUp = () => {
+      setIsResizingStudio(false);
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+    };
+
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+  }, []);
+
+  const handleResizeKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      setStudioWidthPercent((w) => Math.min(MAX_STUDIO_WIDTH, w + 3));
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      setStudioWidthPercent((w) => Math.max(MIN_STUDIO_WIDTH, w - 3));
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      setStudioWidthPercent(DEFAULT_STUDIO_WIDTH);
     }
-    return null;
-  }, [currentMessages]);
+  };
 
   // Auto-scroll smoothly when messages update
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [currentMessages.length, isBusy]);
+
+  const handleMessagesScroll = () => {
+    const el = messagesScrollRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setShowScrollBottom(distanceFromBottom > 180);
+  };
 
   const handleNewChat = useCallback((nextToolMode: ToolMode = 'chat') => {
     abortRef.current?.abort();
@@ -232,12 +343,15 @@ export default function App() {
     window.setTimeout(() => composerInputRef.current?.focus(), 40);
   }, []);
 
-  // Global keyboard shortcut: Cmd/Ctrl + K for New Chat
+  // Global keyboard shortcuts: Cmd/Ctrl + K (New Chat), Cmd/Ctrl + B (Toggle Sidebar)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         handleNewChat('chat');
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'b') {
+        e.preventDefault();
+        setSidebarOpen((prev) => !prev);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -508,24 +622,30 @@ export default function App() {
         refinementInstruction: instruction,
       });
       handleUpdateArtifact({ ...artifact, id: doc.id });
+      notify('Document refined');
     } catch {
-      // Keep existing document intact on error
+      notify('Could not refine document');
     } finally {
       setIsRefiningStudio(false);
     }
   };
 
-  const handleIterateVisual = async (visual: VisualArtifact, nextPrompt: string) => {
+  const handleIterateVisual = async (
+    visual: VisualArtifact,
+    nextPrompt: string,
+    nextStyle?: string
+  ) => {
     setIsRefiningStudio(true);
     try {
       const { artifact } = await generateVisualTool({
         prompt: nextPrompt,
-        style: visual.style,
+        style: nextStyle || visual.style,
         aspectRatio: visual.aspectRatio,
       });
       handleUpdateArtifact({ ...artifact, id: visual.id });
+      notify('Visual updated');
     } catch {
-      // Keep existing visual intact on error
+      notify('Could not regenerate visual');
     } finally {
       setIsRefiningStudio(false);
     }
@@ -550,6 +670,7 @@ export default function App() {
       setActiveThreadId(null);
       setActiveArtifactId(null);
     }
+    notify('Conversation deleted');
   };
 
   const handleExportAllData = () => {
@@ -564,19 +685,52 @@ export default function App() {
     a.click();
     a.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    notify('Exported workspace JSON');
+  };
+
+  const handleWindowDrop = async (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsWindowDraggingFile(false);
+    if (!e.dataTransfer.files?.length) return;
+    const { accepted, error } = await filesToAttachments(e.dataTransfer.files, attachments.length);
+    if (error) {
+      notify(error);
+    }
+    if (accepted.length > 0) {
+      setAttachments((prev) => [...prev, ...accepted]);
+      notify(`Attached ${accepted.length} file${accepted.length > 1 ? 's' : ''}`);
+      composerInputRef.current?.focus();
+    }
   };
 
   const isEmptyState = currentMessages.length === 0;
 
   return (
-    <div className="flex h-dvh w-full overflow-hidden bg-white text-neutral-900 dark:bg-[#212121] dark:text-[#ECECEC]">
-      {/* Left Collapsible Sidebar */}
+    <div
+      onDragOver={(e) => {
+        if (e.dataTransfer.types.includes('Files')) {
+          e.preventDefault();
+          setIsWindowDraggingFile(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) {
+          setIsWindowDraggingFile(false);
+        }
+      }}
+      onDrop={(e) => void handleWindowDrop(e)}
+      className={`relative flex h-dvh w-full overflow-hidden bg-white text-neutral-900 dark:bg-[#212121] dark:text-[#ECECEC] ${
+        isResizingStudio ? 'select-none cursor-col-resize' : ''
+      }`}
+    >
+      {/* Left Collapsible Sidebar + Desktop Mini Icon Rail */}
       <Sidebar
         open={sidebarOpen}
         onCloseMobile={() => {
           if (window.innerWidth < 768) setSidebarOpen(false);
         }}
         onCollapseDesktop={() => setSidebarOpen(false)}
+        onExpandDesktop={() => setSidebarOpen(true)}
         threads={threads}
         activeThreadId={activeThreadId}
         activeToolMode={toolMode}
@@ -587,16 +741,22 @@ export default function App() {
           setToolMode(mode);
           window.setTimeout(() => composerInputRef.current?.focus(), 40);
         }}
-        onTogglePin={(id) =>
+        onTogglePin={(id) => {
           setThreads((prev) =>
-            prev.map((t) => (t.id === id ? { ...t, pinned: !t.pinned } : t))
-          )
-        }
-        onRenameThread={(id, nextTitle) =>
+            prev.map((t) => {
+              if (t.id !== id) return t;
+              const nextPinned = !t.pinned;
+              notify(nextPinned ? 'Chat pinned' : 'Chat unpinned');
+              return { ...t, pinned: nextPinned };
+            })
+          );
+        }}
+        onRenameThread={(id, nextTitle) => {
           setThreads((prev) =>
             prev.map((t) => (t.id === id ? { ...t, title: nextTitle } : t))
-          )
-        }
+          );
+          notify('Chat renamed');
+        }}
         onDeleteThread={handleDeleteThread}
         onToggleTheme={() =>
           setSettings((prev) => ({
@@ -607,65 +767,131 @@ export default function App() {
         onOpenSettings={() => setSettingsOpen(true)}
       />
 
-      {/* Main Content Area (Chat + Optional Split Studio Canvas) */}
+      {/* Main Content Area (Chat + Optional Resizable Studio Canvas) */}
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* Minimalist Top Bar (clutter-free, <= 56px height) */}
+        {/* Minimalist Top Bar — no Studio icon button; opening Studio is via artifact clicks */}
         <header className="no-print flex h-14 shrink-0 items-center justify-between gap-4 border-b border-neutral-200/70 px-3 sm:px-5 dark:border-neutral-800/80">
           <div className="flex min-w-0 items-center gap-2">
+            {/* Mobile-only sidebar trigger (desktop uses mini icon rail when collapsed) */}
             {!sidebarOpen && (
               <button
                 type="button"
                 onClick={() => setSidebarOpen(true)}
                 aria-label="Open sidebar"
                 title="Open sidebar"
-                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-neutral-600 transition-colors hover:bg-neutral-100 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white"
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-neutral-600 transition-colors hover:bg-neutral-100 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 md:hidden dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white"
               >
                 <PanelLeftOpen className="h-[18px] w-[18px]" />
               </button>
             )}
 
-            <span className="text-base font-semibold tracking-tight whitespace-nowrap text-neutral-900 dark:text-neutral-100">
-              Luma
-            </span>
+            {/* Refined ChatGPT-style Model/Speed Popover */}
+            <div ref={modeMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setModeMenuOpen((prev) => !prev)}
+                aria-haspopup="menu"
+                aria-expanded={modeMenuOpen}
+                aria-label={`Luma mode, currently ${settings.reasoningMode}`}
+                className="inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-sm font-semibold tracking-tight whitespace-nowrap text-neutral-900 transition-colors hover:bg-neutral-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-100 dark:hover:bg-neutral-800"
+              >
+                <span>Luma</span>
+                <span className="font-normal text-neutral-400 dark:text-neutral-500">·</span>
+                <span className="text-xs font-medium text-neutral-500 capitalize dark:text-neutral-400">
+                  {settings.reasoningMode}
+                </span>
+                <ChevronDown className="h-3.5 w-3.5 text-neutral-400" />
+              </button>
 
-            {/* Subtle Reasoning Speed Selector */}
-            <button
-              type="button"
-              onClick={() =>
-                setSettings((prev) => ({
-                  ...prev,
-                  reasoningMode: prev.reasoningMode === 'fast' ? 'deep' : 'fast',
-                }))
-              }
-              aria-label={`Switch reasoning mode, currently ${settings.reasoningMode}`}
-              title="Toggle Fast vs Deep reasoning"
-              className="ml-1 inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium whitespace-nowrap text-neutral-500 transition-colors hover:bg-neutral-100 hover:text-neutral-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-neutral-100"
-            >
-              <Zap className="h-3.5 w-3.5 text-teal-700 dark:text-teal-400" />
-              <span>{settings.reasoningMode === 'deep' ? 'Deep' : 'Fast'}</span>
-            </button>
+              {modeMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="Response preferences"
+                  className="absolute top-full left-0 z-40 mt-1.5 w-64 overflow-hidden rounded-2xl border border-neutral-200/90 bg-white p-1.5 shadow-xl dark:border-neutral-700 dark:bg-[#2A2A2A]"
+                >
+                  <p className="px-2.5 pt-1.5 pb-1 text-[11px] font-medium text-neutral-400">
+                    Response speed
+                  </p>
+                  {(
+                    [
+                      {
+                        id: 'fast' as ReasoningMode,
+                        title: 'Fast',
+                        desc: 'Instant answers for everyday chat',
+                      },
+                      {
+                        id: 'deep' as ReasoningMode,
+                        title: 'Deep',
+                        desc: 'Careful reasoning for complex docs & plans',
+                      },
+                    ]
+                  ).map((opt) => {
+                    const active = settings.reasoningMode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={active}
+                        onClick={() => {
+                          setSettings((prev) => ({ ...prev, reasoningMode: opt.id }));
+                          setModeMenuOpen(false);
+                        }}
+                        className="flex w-full items-start justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-neutral-100 dark:hover:bg-neutral-700/70"
+                      >
+                        <div>
+                          <p className="text-xs font-medium text-neutral-900 dark:text-neutral-100">
+                            {opt.title}
+                          </p>
+                          <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                            {opt.desc}
+                          </p>
+                        </div>
+                        {active && <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-teal-700 dark:text-teal-400" />}
+                      </button>
+                    );
+                  })}
+
+                  <div className="my-1.5 h-px bg-neutral-100 dark:bg-neutral-700" />
+
+                  <p className="px-2.5 pt-1 pb-1.5 text-[11px] font-medium text-neutral-400">
+                    Writing style
+                  </p>
+                  <div className="grid grid-cols-3 gap-1 px-1 pb-1">
+                    {(['concise', 'balanced', 'detailed'] as ResponseTone[]).map((tone) => {
+                      const active = settings.responseTone === tone;
+                      return (
+                        <button
+                          key={tone}
+                          type="button"
+                          onClick={() => {
+                            setSettings((prev) => ({ ...prev, responseTone: tone }));
+                            setModeMenuOpen(false);
+                          }}
+                          className={`rounded-lg py-1.5 text-xs font-medium capitalize transition-colors ${
+                            active
+                              ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-950'
+                              : 'text-neutral-600 hover:bg-neutral-100 dark:text-neutral-300 dark:hover:bg-neutral-700'
+                          }`}
+                        >
+                          {tone}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Subtle active thread title when inside a conversation */}
+            {activeThread && (
+              <span className="hidden max-w-[260px] truncate border-l border-neutral-200 pl-3 text-xs text-neutral-500 lg:inline dark:border-neutral-700 dark:text-neutral-400">
+                {activeThread.title}
+              </span>
+            )}
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
-            {latestThreadArtifact && (
-              <button
-                type="button"
-                onClick={() =>
-                  setActiveArtifactId((prev) => (prev ? null : latestThreadArtifact.id))
-                }
-                aria-label={activeArtifact ? 'Hide Studio panel' : 'Open Studio panel'}
-                aria-pressed={Boolean(activeArtifact)}
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
-                  activeArtifact
-                    ? 'border-teal-700/60 bg-teal-50/70 text-teal-800 dark:border-teal-400/50 dark:bg-teal-950/40 dark:text-teal-300'
-                    : 'border-neutral-200 text-neutral-700 hover:bg-neutral-50 dark:border-neutral-700 dark:text-neutral-200 dark:hover:bg-neutral-800'
-                }`}
-              >
-                <LayoutPanelLeft className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Studio</span>
-              </button>
-            )}
-
             <button
               type="button"
               onClick={() => {
@@ -673,11 +899,13 @@ export default function App() {
                   setIsTemporaryMode(false);
                   setTemporaryMessages([]);
                   setActiveArtifactId(null);
+                  notify('Returned to standard chat');
                 } else {
                   setIsTemporaryMode(true);
                   setActiveThreadId(null);
                   setTemporaryMessages([]);
                   setActiveArtifactId(null);
+                  notify('Temporary chat — not saved');
                 }
               }}
               aria-label={isTemporaryMode ? 'Exit temporary chat' : 'Start temporary chat'}
@@ -697,7 +925,7 @@ export default function App() {
               type="button"
               onClick={() => handleNewChat('chat')}
               aria-label="New chat"
-              title="New chat"
+              title="New chat (⌘K)"
               className="flex h-9 w-9 items-center justify-center rounded-lg text-neutral-600 transition-colors hover:bg-neutral-100 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white"
             >
               <Plus className="h-[18px] w-[18px]" />
@@ -705,20 +933,23 @@ export default function App() {
           </div>
         </header>
 
-        {/* Split Workspace: Chat Column + Optional Studio Panel */}
-        <div className="flex min-h-0 flex-1 overflow-hidden">
-          <main className="flex min-w-0 flex-1 flex-col">
+        {/* Split Workspace: Chat Column + Resizable Studio Panel */}
+        <div ref={splitContainerRef} className="relative flex min-h-0 flex-1 overflow-hidden">
+          <main className="relative flex min-w-0 flex-1 flex-col">
             {isEmptyState ? (
               /* Clean Centered ChatGPT-Style Welcome Viewport */
               <div className="flex flex-1 flex-col items-center justify-center overflow-y-auto px-4 py-10 sm:px-6">
-                <div className="w-full max-w-3xl space-y-8">
-                  <div className="text-center">
+                <div className="w-full max-w-[740px] space-y-7">
+                  <div className="flex flex-col items-center text-center">
+                    <div className="mb-3.5 flex h-10 w-10 items-center justify-center rounded-2xl border border-neutral-200/90 bg-neutral-50 text-teal-700 dark:border-neutral-800 dark:bg-[#2A2A2A] dark:text-teal-400">
+                      <LumaMark className="h-5 w-5" />
+                    </div>
                     {isTemporaryMode && (
-                      <p className="mb-2 text-xs font-medium text-neutral-500 dark:text-neutral-400">
+                      <p className="mb-1.5 text-xs font-medium text-neutral-500 dark:text-neutral-400">
                         Temporary chat · Not saved to sidebar history
                       </p>
                     )}
-                    <h1 className="text-3xl font-semibold tracking-tight text-balance text-neutral-900 sm:text-4xl dark:text-neutral-100">
+                    <h1 className="text-3xl font-semibold tracking-tight text-balance text-neutral-900 sm:text-[2.125rem] dark:text-neutral-100">
                       What can I help with?
                     </h1>
                   </div>
@@ -741,10 +972,11 @@ export default function App() {
                     onSubmit={handleSubmit}
                     onStop={() => abortRef.current?.abort()}
                     inputRef={composerInputRef}
+                    fileInputRefExternal={fileInputRef}
                     centered
                   />
 
-                  {/* Minimal 4-Tool Starter Row */}
+                  {/* Streamlined 4-Tool Starter Grid */}
                   <div className="mx-auto grid max-w-2xl grid-cols-1 gap-2.5 sm:grid-cols-2">
                     {STARTER_ACTIONS.map((item) => {
                       const Icon = item.icon;
@@ -755,19 +987,26 @@ export default function App() {
                           onClick={() => {
                             setToolMode(item.toolMode);
                             setComposerValue(item.prompt);
-                            composerInputRef.current?.focus();
+                            if (item.opensFilePicker) {
+                              fileInputRef.current?.click();
+                            } else {
+                              composerInputRef.current?.focus();
+                            }
                           }}
-                          className="flex items-start gap-3 rounded-2xl border border-neutral-200/90 bg-white px-4 py-3 text-left transition-colors hover:border-neutral-300 hover:bg-neutral-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:border-neutral-800 dark:bg-[#262626] dark:hover:border-neutral-700 dark:hover:bg-[#2B2B2B]"
+                          className="group flex items-start justify-between gap-3 rounded-2xl border border-neutral-200/80 bg-white px-4 py-3.5 text-left transition-all hover:border-neutral-300 hover:bg-neutral-50/80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:border-neutral-800 dark:bg-[#262626] dark:hover:border-neutral-700 dark:hover:bg-[#2B2B2B]"
                         >
-                          <Icon className="mt-0.5 h-4 w-4 shrink-0 text-teal-700 dark:text-teal-400" />
-                          <div className="min-w-0">
-                            <p className="text-sm font-medium text-neutral-900 dark:text-neutral-100">
-                              {item.title}
-                            </p>
-                            <p className="mt-0.5 text-xs text-neutral-500 dark:text-neutral-400">
-                              {item.subtitle}
-                            </p>
+                          <div className="flex min-w-0 items-start gap-3">
+                            <Icon className="mt-0.5 h-4 w-4 shrink-0 text-teal-700 dark:text-teal-400" />
+                            <div className="min-w-0">
+                              <p className="text-sm font-medium text-neutral-900 dark:text-neutral-100">
+                                {item.title}
+                              </p>
+                              <p className="mt-0.5 text-xs leading-relaxed text-neutral-500 dark:text-neutral-400">
+                                {item.subtitle}
+                              </p>
+                            </div>
                           </div>
+                          <ArrowUpRight className="mt-0.5 h-3.5 w-3.5 shrink-0 text-neutral-300 transition-colors group-hover:text-neutral-600 dark:text-neutral-600 dark:group-hover:text-neutral-300" />
                         </button>
                       );
                     })}
@@ -777,7 +1016,11 @@ export default function App() {
             ) : (
               /* Active Conversation Viewport */
               <>
-                <div className="flex-1 overflow-y-auto">
+                <div
+                  ref={messagesScrollRef}
+                  onScroll={handleMessagesScroll}
+                  className="flex-1 overflow-y-auto"
+                >
                   <MessageList
                     messages={currentMessages}
                     isStreaming={isBusy}
@@ -785,9 +1028,24 @@ export default function App() {
                     onOpenArtifact={(art) => setActiveArtifactId(art.id)}
                     onRegenerate={handleRegenerate}
                     onEditUserMessage={handleEditUserMessage}
+                    onNotify={notify}
                   />
                   <div ref={messagesEndRef} />
                 </div>
+
+                {/* Floating Scroll-to-Bottom Button */}
+                {showScrollBottom && (
+                  <div className="pointer-events-none absolute right-0 bottom-32 left-0 z-10 flex justify-center">
+                    <button
+                      type="button"
+                      onClick={() => messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })}
+                      aria-label="Scroll to latest message"
+                      className="pointer-events-auto flex h-9 w-9 items-center justify-center rounded-full border border-neutral-200 bg-white text-neutral-700 shadow-md transition-transform hover:scale-105 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:border-neutral-700 dark:bg-[#2A2A2A] dark:text-neutral-200 dark:hover:text-white"
+                    >
+                      <ArrowDown className="h-4 w-4" />
+                    </button>
+                  </div>
+                )}
 
                 <div className="no-print shrink-0 bg-white px-4 pt-2 pb-4 sm:px-6 dark:bg-[#212121]">
                   <ChatComposer
@@ -808,25 +1066,90 @@ export default function App() {
                     onSubmit={handleSubmit}
                     onStop={() => abortRef.current?.abort()}
                     inputRef={composerInputRef}
+                    fileInputRefExternal={fileInputRef}
                   />
                 </div>
               </>
             )}
           </main>
 
+          {/* Drag-to-Resize Studio Divider (Desktop lg+) */}
+          {activeArtifact && (
+            <div
+              role="separator"
+              tabIndex={0}
+              aria-orientation="vertical"
+              aria-label="Resize Studio panel"
+              aria-valuemin={MIN_STUDIO_WIDTH}
+              aria-valuemax={MAX_STUDIO_WIDTH}
+              aria-valuenow={Math.round(studioWidthPercent)}
+              title="Drag to resize Studio (double-click to reset)"
+              onPointerDown={handleStartStudioResize}
+              onDoubleClick={() => setStudioWidthPercent(DEFAULT_STUDIO_WIDTH)}
+              onKeyDown={handleResizeKeyDown}
+              className="group relative hidden w-2 shrink-0 cursor-col-resize items-center justify-center bg-transparent transition-colors focus-visible:outline-2 focus-visible:outline-teal-700 lg:flex"
+            >
+              <div
+                className={`h-full w-px transition-colors ${
+                  isResizingStudio
+                    ? 'bg-teal-600 dark:bg-teal-400'
+                    : 'bg-neutral-200/80 group-hover:bg-teal-600/70 dark:bg-neutral-800 dark:group-hover:bg-teal-400/70'
+                }`}
+              />
+              <div
+                className={`pointer-events-none absolute flex h-9 w-1 rounded-full transition-opacity ${
+                  isResizingStudio
+                    ? 'bg-teal-600 opacity-100 dark:bg-teal-400'
+                    : 'bg-neutral-400/70 opacity-0 group-hover:opacity-100 dark:bg-neutral-500'
+                }`}
+              />
+            </div>
+          )}
+
           {/* Split Interactive Studio Pane (Docs, Slides, Visuals) */}
           {activeArtifact && (
             <StudioPanel
               artifact={activeArtifact}
+              widthPercent={studioWidthPercent}
               onUpdateArtifact={handleUpdateArtifact}
               onClose={() => setActiveArtifactId(null)}
               onRefineDocument={handleRefineDocument}
               onIterateVisual={handleIterateVisual}
+              onNotify={notify}
               isRefining={isRefiningStudio}
             />
           )}
         </div>
       </div>
+
+      {/* Full-Window Drag-and-Drop Overlay */}
+      {isWindowDraggingFile && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-white/80 backdrop-blur-xs dark:bg-[#171717]/80"
+        >
+          <div className="flex flex-col items-center gap-2 rounded-3xl border border-dashed border-teal-700 bg-white px-10 py-8 shadow-lg dark:border-teal-400 dark:bg-[#242424]">
+            <Upload className="h-7 w-7 text-teal-700 dark:text-teal-400" />
+            <p className="text-base font-semibold text-neutral-900 dark:text-neutral-100">
+              Drop photos or documents to attach
+            </p>
+            <p className="text-xs text-neutral-500 dark:text-neutral-400">
+              PNG, JPG, WebP, PDF, TXT, Markdown, CSV, or JSON
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Quiet Toast Notification */}
+      {toastMessage && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="pointer-events-none fixed bottom-6 left-1/2 z-50 -translate-x-1/2 rounded-full bg-neutral-900 px-4 py-2 text-xs font-medium text-white shadow-lg dark:bg-white dark:text-neutral-950"
+        >
+          {toastMessage}
+        </div>
+      )}
 
       {/* Minimal Settings Modal */}
       <SettingsModal
@@ -839,12 +1162,14 @@ export default function App() {
           setActiveThreadId(null);
           setActiveArtifactId(null);
           setSettingsOpen(false);
+          notify('Example conversations restored');
         }}
         onClearAllThreads={() => {
           setThreads([]);
           setActiveThreadId(null);
           setActiveArtifactId(null);
           setSettingsOpen(false);
+          notify('All chats cleared');
         }}
         onClose={() => setSettingsOpen(false)}
       />
