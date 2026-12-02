@@ -5,21 +5,27 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  Code2,
   Copy,
   Download,
   Edit3,
   Eye,
   FileDown,
   Maximize2,
+  MessageSquarePlus,
   Minimize2,
+  Monitor,
   Plus,
   Printer,
   RefreshCw,
+  Smartphone,
   Trash2,
   X,
 } from 'lucide-react';
 import type {
+  ArtifactComment,
   DocumentArtifact,
+  HtmlArtifact,
   SlideDeckArtifact,
   SlideItem,
   SlideLayout,
@@ -31,6 +37,7 @@ import { computeDocumentStats, createBlankSlide, reorderSlides } from '../utils/
 import {
   exportDocumentToDocx,
   exportDocumentToMarkdown,
+  exportHtmlArtifact,
   exportSlideDeckToPptx,
   exportVisualToPng,
   exportVisualToSvg,
@@ -38,6 +45,11 @@ import {
 } from '../utils/exporters';
 import { sanitizeSvgMarkup, svgToDataUrl } from '../utils/svgSanitizer';
 import { MarkdownRenderer } from './MarkdownRenderer';
+import {
+  AnnotationTray,
+  CanvasAnnotationLayer,
+  type PendingAnnotation,
+} from './AnnotationTray';
 
 interface StudioPanelProps {
   artifact: StudioArtifact;
@@ -46,6 +58,8 @@ interface StudioPanelProps {
   onClose: () => void;
   onRefineDocument?: (doc: DocumentArtifact, instruction: string) => Promise<void>;
   onIterateVisual?: (visual: VisualArtifact, nextPrompt: string, nextStyle?: string) => Promise<void>;
+  onSendCommentsToChat: (artifact: StudioArtifact, comments: ArtifactComment[]) => Promise<void>;
+  onInsertCommentsToComposer: (artifact: StudioArtifact, comments: ArtifactComment[]) => void;
   onNotify?: (message: string) => void;
   isRefining?: boolean;
 }
@@ -57,17 +71,100 @@ export function StudioPanel({
   onClose,
   onRefineDocument,
   onIterateVisual,
+  onSendCommentsToChat,
+  onInsertCommentsToComposer,
   onNotify,
   isRefining = false,
 }: StudioPanelProps) {
+  const [annotating, setAnnotating] = useState(false);
+  const [pendingAnnotation, setPendingAnnotation] = useState<PendingAnnotation | null>(null);
+  const [activeCommentId, setActiveCommentId] = useState<string | null>(null);
+  const [slideJumpIndex, setSlideJumpIndex] = useState<number | null>(null);
+
+  // Reset transient annotation draft when switching to a different artifact
+  useEffect(() => {
+    setAnnotating(false);
+    setPendingAnnotation(null);
+    setActiveCommentId(null);
+    setSlideJumpIndex(null);
+  }, [artifact.id]);
+
+  const comments = artifact.comments ?? [];
+
+  const handleAddComment = (draft: PendingAnnotation, body: string) => {
+    const nextComment: ArtifactComment = {
+      id: `cmt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      x: draft.x,
+      y: draft.y,
+      slideIndex: draft.slideIndex,
+      targetLabel: draft.targetLabel,
+      excerpt: draft.excerpt,
+      body,
+      createdAt: Date.now(),
+      resolved: false,
+    };
+    onUpdateArtifact({
+      ...artifact,
+      comments: [...comments, nextComment],
+      updatedAt: Date.now(),
+    });
+    setPendingAnnotation(null);
+    setActiveCommentId(nextComment.id);
+    onNotify?.('Comment added');
+  };
+
+  const handleDeleteComment = (commentId: string) => {
+    onUpdateArtifact({
+      ...artifact,
+      comments: comments.filter((c) => c.id !== commentId),
+      updatedAt: Date.now(),
+    });
+    if (activeCommentId === commentId) setActiveCommentId(null);
+  };
+
+  const handleClearComments = () => {
+    onUpdateArtifact({
+      ...artifact,
+      comments: comments.filter((c) => c.resolved),
+      updatedAt: Date.now(),
+    });
+    setPendingAnnotation(null);
+    setActiveCommentId(null);
+  };
+
+  const handleSelectComment = (comment: ArtifactComment) => {
+    setActiveCommentId(comment.id);
+    if (artifact.type === 'slides' && typeof comment.slideIndex === 'number') {
+      setSlideJumpIndex(comment.slideIndex);
+    }
+  };
+
+  const openComments = comments.filter((c) => !c.resolved);
+
+  const handleSendAll = async () => {
+    if (openComments.length === 0) return;
+    setAnnotating(false);
+    setPendingAnnotation(null);
+    await onSendCommentsToChat(artifact, openComments);
+  };
+
+  const handleInsertDraft = () => {
+    if (openComments.length === 0) return;
+    setAnnotating(false);
+    setPendingAnnotation(null);
+    onInsertCommentsToComposer(artifact, openComments);
+  };
+
   return (
     <section
       aria-label={
         artifact.type === 'document'
           ? 'Document Studio'
           : artifact.type === 'slides'
-            ? 'Slides Studio'
-            : 'Visual Studio'
+            ? 'PPT Studio'
+            : artifact.type === 'html'
+              ? 'HTML Studio'
+              : 'Image Studio'
       }
       style={widthPercent ? { ['--studio-w' as string]: `${widthPercent}%` } : undefined}
       className="fixed inset-0 z-30 flex h-full w-full flex-col border-l border-neutral-200 bg-white lg:static lg:z-auto lg:w-[var(--studio-w,52%)] lg:shrink-0 dark:border-neutral-800 dark:bg-[#1C1C1C]"
@@ -75,6 +172,21 @@ export function StudioPanel({
       {artifact.type === 'document' && (
         <DocumentStudioView
           doc={artifact}
+          annotating={annotating}
+          onToggleAnnotate={() => {
+            setAnnotating((prev) => {
+              const next = !prev;
+              if (next) {
+                setPendingAnnotation({ targetLabel: `Document · ${artifact.title}` });
+              } else {
+                setPendingAnnotation(null);
+              }
+              return next;
+            });
+          }}
+          onRequestComment={(draft) => {
+            setPendingAnnotation(draft);
+          }}
           onChange={onUpdateArtifact}
           onClose={onClose}
           onRefine={onRefineDocument}
@@ -85,6 +197,25 @@ export function StudioPanel({
       {artifact.type === 'slides' && (
         <SlideDeckStudioView
           deck={artifact}
+          annotating={annotating}
+          comments={comments}
+          pendingPin={pendingAnnotation}
+          activeCommentId={activeCommentId}
+          jumpToSlideIndex={slideJumpIndex}
+          onClearJump={() => setSlideJumpIndex(null)}
+          onToggleAnnotate={() => {
+            setAnnotating((prev) => !prev);
+            setPendingAnnotation(null);
+          }}
+          onPlacePin={(slideIdx, slideTitle, coords) =>
+            setPendingAnnotation({
+              x: coords.x,
+              y: coords.y,
+              slideIndex: slideIdx,
+              targetLabel: `Slide ${slideIdx + 1} · ${slideTitle}`,
+            })
+          }
+          onSelectComment={handleSelectComment}
           onChange={onUpdateArtifact}
           onClose={onClose}
           onNotify={onNotify}
@@ -93,12 +224,68 @@ export function StudioPanel({
       {artifact.type === 'visual' && (
         <VisualStudioView
           visual={artifact}
+          annotating={annotating}
+          comments={comments}
+          pendingPin={pendingAnnotation}
+          activeCommentId={activeCommentId}
+          onToggleAnnotate={() => {
+            setAnnotating((prev) => !prev);
+            setPendingAnnotation(null);
+          }}
+          onPlacePin={(coords) =>
+            setPendingAnnotation({
+              x: coords.x,
+              y: coords.y,
+              targetLabel: `Image pin #${openComments.length + 1}`,
+            })
+          }
+          onSelectComment={handleSelectComment}
           onClose={onClose}
           onIterate={onIterateVisual}
           onNotify={onNotify}
           isRefining={isRefining}
         />
       )}
+      {artifact.type === 'html' && (
+        <HtmlStudioView
+          htmlArt={artifact}
+          annotating={annotating}
+          comments={comments}
+          pendingPin={pendingAnnotation}
+          activeCommentId={activeCommentId}
+          onToggleAnnotate={() => {
+            setAnnotating((prev) => !prev);
+            setPendingAnnotation(null);
+          }}
+          onPlacePin={(coords) =>
+            setPendingAnnotation({
+              x: coords.x,
+              y: coords.y,
+              targetLabel: `HTML pin #${openComments.length + 1}`,
+            })
+          }
+          onRequestComment={(draft) => setPendingAnnotation(draft)}
+          onSelectComment={handleSelectComment}
+          onChange={onUpdateArtifact}
+          onClose={onClose}
+          onNotify={onNotify}
+        />
+      )}
+
+      {/* Docked Annotation Comments Tray with "Send all to chat" */}
+      <AnnotationTray
+        comments={comments}
+        pendingAnnotation={pendingAnnotation}
+        activeCommentId={activeCommentId}
+        isBusy={isRefining}
+        onAddComment={handleAddComment}
+        onCancelPending={() => setPendingAnnotation(null)}
+        onDeleteComment={handleDeleteComment}
+        onClearComments={handleClearComments}
+        onSelectComment={handleSelectComment}
+        onSendAllToChat={() => void handleSendAll()}
+        onInsertIntoComposer={handleInsertDraft}
+      />
     </section>
   );
 }
@@ -109,6 +296,9 @@ export function StudioPanel({
 
 function DocumentStudioView({
   doc,
+  annotating,
+  onToggleAnnotate,
+  onRequestComment,
   onChange,
   onClose,
   onRefine,
@@ -116,6 +306,9 @@ function DocumentStudioView({
   isRefining,
 }: {
   doc: DocumentArtifact;
+  annotating: boolean;
+  onToggleAnnotate: () => void;
+  onRequestComment: (draft: PendingAnnotation) => void;
   onChange: (next: DocumentArtifact) => void;
   onClose: () => void;
   onRefine?: (doc: DocumentArtifact, instruction: string) => Promise<void>;
@@ -126,6 +319,7 @@ function DocumentStudioView({
   const [copied, setCopied] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [statusError, setStatusError] = useState<string | null>(null);
+  const [selectedExcerpt, setSelectedExcerpt] = useState<string>('');
 
   const stats = computeDocumentStats(doc.content);
 
@@ -150,6 +344,15 @@ function DocumentStudioView({
       setStatusError(err instanceof Error ? err.message : 'Export failed.');
     } finally {
       setExporting(false);
+    }
+  };
+
+  const handlePreviewMouseUp = () => {
+    const sel = window.getSelection()?.toString().trim() ?? '';
+    if (sel.length >= 3) {
+      setSelectedExcerpt(sel.slice(0, 140));
+    } else {
+      setSelectedExcerpt('');
     }
   };
 
@@ -187,6 +390,20 @@ function DocumentStudioView({
         </div>
 
         <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={onToggleAnnotate}
+            aria-pressed={annotating}
+            aria-label="Add comment to document"
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
+              annotating
+                ? 'border-teal-700 bg-teal-50 text-teal-800 dark:border-teal-400 dark:bg-teal-950/50 dark:text-teal-300'
+                : 'border-neutral-200 text-neutral-700 hover:bg-neutral-50 dark:border-neutral-700 dark:text-neutral-200 dark:hover:bg-neutral-800'
+            }`}
+          >
+            <MessageSquarePlus className="h-3.5 w-3.5" />
+            <span>Comment</span>
+          </button>
           <button
             type="button"
             onClick={handleCopy}
@@ -235,26 +452,45 @@ function DocumentStudioView({
         </div>
       </div>
 
-      {/* Quick AI Refinement Strip */}
+      {/* Quick AI Refinement Strip + Highlighted Text Quick Comment */}
       {onRefine && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-neutral-200/70 bg-neutral-50/70 px-4 py-2 text-xs dark:border-neutral-800 dark:bg-[#171717]">
           <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-neutral-500 dark:text-neutral-400">Refine:</span>
-            {[
-              { label: 'Shorter', instruction: 'Make this document more concise while preserving all key facts and structure.' },
-              { label: 'Executive tone', instruction: 'Rewrite in a crisp, formal executive tone.' },
-              { label: 'Add action table', instruction: 'Add a clear Next Steps & Owners Markdown table at the end.' },
-            ].map((item) => (
+            {selectedExcerpt ? (
               <button
-                key={item.label}
                 type="button"
-                disabled={isRefining}
-                onClick={() => void onRefine(doc, item.instruction)}
-                className="rounded-md border border-neutral-200 bg-white px-2.5 py-1 text-xs font-medium text-neutral-700 transition-colors hover:border-neutral-300 hover:text-neutral-950 disabled:opacity-50 dark:border-neutral-700 dark:bg-[#242424] dark:text-neutral-200 dark:hover:border-neutral-600"
+                onClick={() => {
+                  onRequestComment({
+                    targetLabel: 'Selected text',
+                    excerpt: selectedExcerpt,
+                  });
+                  setSelectedExcerpt('');
+                }}
+                className="inline-flex items-center gap-1.5 rounded-md bg-teal-700 px-2.5 py-1 text-xs font-medium text-white hover:bg-teal-800 dark:bg-teal-500 dark:text-neutral-950"
               >
-                {item.label}
+                <MessageSquarePlus className="h-3.5 w-3.5" />
+                <span>Comment on selection</span>
               </button>
-            ))}
+            ) : (
+              <>
+                <span className="text-neutral-500 dark:text-neutral-400">Refine:</span>
+                {[
+                  { label: 'Shorter', instruction: 'Make this document more concise while preserving all key facts and structure.' },
+                  { label: 'Executive tone', instruction: 'Rewrite in a crisp, formal executive tone.' },
+                  { label: 'Add action table', instruction: 'Add a clear Next Steps & Owners Markdown table at the end.' },
+                ].map((item) => (
+                  <button
+                    key={item.label}
+                    type="button"
+                    disabled={isRefining}
+                    onClick={() => void onRefine(doc, item.instruction)}
+                    className="rounded-md border border-neutral-200 bg-white px-2.5 py-1 text-xs font-medium text-neutral-700 transition-colors hover:border-neutral-300 hover:text-neutral-950 disabled:opacity-50 dark:border-neutral-700 dark:bg-[#242424] dark:text-neutral-200 dark:hover:border-neutral-600"
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </>
+            )}
           </div>
           <span className="font-mono text-[11px] text-neutral-500 tabular-nums dark:text-neutral-400">
             {isRefining ? 'Refining document...' : `${stats.words} words · ${stats.readingMinutes} min read`}
@@ -269,12 +505,12 @@ function DocumentStudioView({
       )}
 
       {/* Document Canvas Body */}
-      <div className="flex-1 overflow-y-auto px-6 py-7 sm:px-10">
+      <div className="flex-1 overflow-y-auto px-6 py-7 sm:px-10" onMouseUp={handlePreviewMouseUp}>
         <div className="mx-auto max-w-2xl">
           {mode === 'preview' ? (
             <>
               <p className="text-xs font-medium text-neutral-500 dark:text-neutral-400">
-                {doc.category}
+                {doc.category} · Highlight any text to comment
               </p>
               <h1 className="mt-1 text-2xl font-semibold tracking-tight text-neutral-900 sm:text-3xl dark:text-neutral-100">
                 {doc.title}
@@ -332,16 +568,34 @@ function DocumentStudioView({
 }
 
 /* -------------------------------------------------------------------------- */
-/*                                SLIDES STUDIO                               */
+/*                                 PPT STUDIO                                 */
 /* -------------------------------------------------------------------------- */
 
 function SlideDeckStudioView({
   deck,
+  annotating,
+  comments,
+  pendingPin,
+  activeCommentId,
+  jumpToSlideIndex,
+  onClearJump,
+  onToggleAnnotate,
+  onPlacePin,
+  onSelectComment,
   onChange,
   onClose,
   onNotify,
 }: {
   deck: SlideDeckArtifact;
+  annotating: boolean;
+  comments: ArtifactComment[];
+  pendingPin: PendingAnnotation | null;
+  activeCommentId: string | null;
+  jumpToSlideIndex: number | null;
+  onClearJump: () => void;
+  onToggleAnnotate: () => void;
+  onPlacePin: (slideIndex: number, slideTitle: string, coords: { x: number; y: number }) => void;
+  onSelectComment: (comment: ArtifactComment) => void;
   onChange: (next: SlideDeckArtifact) => void;
   onClose: () => void;
   onNotify?: (message: string) => void;
@@ -352,9 +606,18 @@ function SlideDeckStudioView({
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (jumpToSlideIndex !== null && jumpToSlideIndex >= 0 && jumpToSlideIndex < deck.slides.length) {
+      setActiveIndex(jumpToSlideIndex);
+      onClearJump();
+    }
+  }, [jumpToSlideIndex, deck.slides.length, onClearJump]);
+
   const safeIndex = Math.min(activeIndex, Math.max(0, deck.slides.length - 1));
   const currentSlide = deck.slides[safeIndex];
   const palette = SLIDE_THEMES[deck.theme] ?? SLIDE_THEMES.editorial;
+  const slideComments = comments.filter((c) => c.slideIndex === safeIndex);
+  const slidePendingPin = pendingPin?.slideIndex === safeIndex ? pendingPin : null;
 
   useEffect(() => {
     if (!isPresenting) return;
@@ -431,6 +694,21 @@ function SlideDeckStudioView({
         <div className="flex items-center gap-1.5">
           <button
             type="button"
+            onClick={onToggleAnnotate}
+            aria-pressed={annotating}
+            aria-label="Annotate slide with comments"
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
+              annotating
+                ? 'border-teal-700 bg-teal-50 text-teal-800 dark:border-teal-400 dark:bg-teal-950/50 dark:text-teal-300'
+                : 'border-neutral-200 text-neutral-700 hover:bg-neutral-50 dark:border-neutral-700 dark:text-neutral-200 dark:hover:bg-neutral-800'
+            }`}
+          >
+            <MessageSquarePlus className="h-3.5 w-3.5" />
+            <span>{annotating ? 'Annotating' : 'Annotate'}</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setIsEditingSlide((prev) => !prev)}
             aria-pressed={isEditingSlide}
             className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
@@ -440,7 +718,7 @@ function SlideDeckStudioView({
             }`}
           >
             <Edit3 className="h-3.5 w-3.5" />
-            <span>{isEditingSlide ? 'Done' : 'Edit slide'}</span>
+            <span>{isEditingSlide ? 'Done' : 'Edit'}</span>
           </button>
 
           <button
@@ -545,17 +823,25 @@ function SlideDeckStudioView({
         </div>
       )}
 
-      {/* Main Slide Canvas + Editor */}
+      {/* Main Slide Canvas + Annotation Layer + Editor */}
       <div className="flex-1 overflow-y-auto p-5">
         <div className="mx-auto max-w-2xl space-y-4">
-          {/* 16:9 Live Slide Stage */}
-          <SlideCanvas
-            slide={currentSlide}
-            deckTitle={deck.title}
-            index={safeIndex}
-            total={deck.slides.length}
-            palette={palette}
-          />
+          <CanvasAnnotationLayer
+            annotating={annotating}
+            comments={slideComments}
+            pendingPin={slidePendingPin}
+            activeCommentId={activeCommentId}
+            onPlacePin={(coords) => onPlacePin(safeIndex, currentSlide.title, coords)}
+            onSelectComment={onSelectComment}
+          >
+            <SlideCanvas
+              slide={currentSlide}
+              deckTitle={deck.title}
+              index={safeIndex}
+              total={deck.slides.length}
+              palette={palette}
+            />
+          </CanvasAnnotationLayer>
 
           {/* Prev / Next Navigation */}
           <div className="flex items-center justify-between">
@@ -687,6 +973,7 @@ function SlideDeckStudioView({
           <div className="grid grid-cols-3 gap-2 pt-1 sm:grid-cols-5">
             {deck.slides.map((slide, idx) => {
               const selected = idx === safeIndex;
+              const pinCount = comments.filter((c) => !c.resolved && c.slideIndex === idx).length;
               return (
                 <button
                   key={slide.id}
@@ -700,9 +987,16 @@ function SlideDeckStudioView({
                       : 'border-neutral-200 bg-white hover:border-neutral-300 dark:border-neutral-800 dark:bg-[#222222] dark:hover:border-neutral-700'
                   }`}
                 >
-                  <span className="font-mono text-[10px] text-neutral-400 tabular-nums">
-                    {String(idx + 1).padStart(2, '0')}
-                  </span>
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="font-mono text-[10px] text-neutral-400 tabular-nums">
+                      {String(idx + 1).padStart(2, '0')}
+                    </span>
+                    {pinCount > 0 && (
+                      <span className="font-mono text-[10px] font-semibold text-teal-700 tabular-nums dark:text-teal-400">
+                        {pinCount}
+                      </span>
+                    )}
+                  </div>
                   <span className="mt-1.5 line-clamp-2 text-[11px] font-medium leading-snug text-neutral-800 dark:text-neutral-200">
                     {slide.title}
                   </span>
@@ -942,7 +1236,7 @@ function SlideCanvas({
 }
 
 /* -------------------------------------------------------------------------- */
-/*                                VISUAL STUDIO                               */
+/*                                IMAGE STUDIO                                */
 /* -------------------------------------------------------------------------- */
 
 const VISUAL_STYLE_PRESETS = [
@@ -954,12 +1248,26 @@ const VISUAL_STYLE_PRESETS = [
 
 function VisualStudioView({
   visual,
+  annotating,
+  comments,
+  pendingPin,
+  activeCommentId,
+  onToggleAnnotate,
+  onPlacePin,
+  onSelectComment,
   onClose,
   onIterate,
   onNotify,
   isRefining,
 }: {
   visual: VisualArtifact;
+  annotating: boolean;
+  comments: ArtifactComment[];
+  pendingPin: PendingAnnotation | null;
+  activeCommentId: string | null;
+  onToggleAnnotate: () => void;
+  onPlacePin: (coords: { x: number; y: number }) => void;
+  onSelectComment: (comment: ArtifactComment) => void;
   onClose: () => void;
   onIterate?: (visual: VisualArtifact, nextPrompt: string, nextStyle?: string) => Promise<void>;
   onNotify?: (message: string) => void;
@@ -1006,6 +1314,20 @@ function VisualStudioView({
         <div className="flex items-center gap-1.5">
           <button
             type="button"
+            onClick={onToggleAnnotate}
+            aria-pressed={annotating}
+            aria-label="Annotate image with comment pins"
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
+              annotating
+                ? 'border-teal-700 bg-teal-50 text-teal-800 dark:border-teal-400 dark:bg-teal-950/50 dark:text-teal-300'
+                : 'border-neutral-200 text-neutral-700 hover:bg-neutral-50 dark:border-neutral-700 dark:text-neutral-200 dark:hover:bg-neutral-800'
+            }`}
+          >
+            <MessageSquarePlus className="h-3.5 w-3.5" />
+            <span>{annotating ? 'Annotating' : 'Annotate'}</span>
+          </button>
+          <button
+            type="button"
             onClick={() => {
               exportVisualToSvg(visual);
               onNotify?.('Downloaded .svg');
@@ -1029,7 +1351,7 @@ function VisualStudioView({
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close Visual Studio"
+            aria-label="Close Image Studio"
             className="flex h-8 w-8 items-center justify-center rounded-lg text-neutral-500 hover:bg-neutral-100 hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white"
           >
             <X className="h-4 w-4" />
@@ -1039,13 +1361,22 @@ function VisualStudioView({
 
       <div className="flex-1 overflow-y-auto p-6">
         <div className="mx-auto max-w-2xl space-y-5">
-          <div className="overflow-hidden rounded-2xl border border-neutral-200 bg-neutral-100 dark:border-neutral-800 dark:bg-neutral-900">
-            <img
-              src={svgToDataUrl(safeSvg)}
-              alt={visual.title}
-              className="h-auto w-full object-contain"
-            />
-          </div>
+          <CanvasAnnotationLayer
+            annotating={annotating}
+            comments={comments}
+            pendingPin={pendingPin}
+            activeCommentId={activeCommentId}
+            onPlacePin={onPlacePin}
+            onSelectComment={onSelectComment}
+          >
+            <div className="overflow-hidden rounded-2xl border border-neutral-200 bg-neutral-100 dark:border-neutral-800 dark:bg-neutral-900">
+              <img
+                src={svgToDataUrl(safeSvg)}
+                alt={visual.title}
+                className="h-auto w-full object-contain"
+              />
+            </div>
+          </CanvasAnnotationLayer>
 
           {error && (
             <div role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700 dark:bg-red-950/40 dark:text-red-300">
@@ -1105,10 +1436,10 @@ function VisualStudioView({
                   Adjust prompt & regenerate
                 </label>
                 <select
-                  aria-label="Visual style preset"
+                  aria-label="Image style preset"
                   value={styleDraft}
                   onChange={(e) => setStyleDraft(e.target.value)}
-                  className="rounded-lg border border-neutral-200 bg-white px-2.5 py-1 text-xs font-medium text-neutral-700 focus:outline-none dark:border-neutral-700 dark:bg-[#242424] dark:text-neutral-200"
+                  className="rounded-lg border border-neutral-200 bg-white px-2.5 py-1 text-xs font-medium text-neutral-700 focus:border-teal-700 focus:outline-none dark:border-neutral-700 dark:bg-[#242424] dark:text-neutral-200"
                 >
                   {VISUAL_STYLE_PRESETS.map((preset) => (
                     <option key={preset} value={preset}>
@@ -1122,22 +1453,249 @@ function VisualStudioView({
                 rows={2}
                 value={promptDraft}
                 onChange={(e) => setPromptDraft(e.target.value)}
-                className="w-full resize-none rounded-xl border border-neutral-200 bg-white p-2.5 text-sm text-neutral-900 focus:border-teal-700 focus:outline-none dark:border-neutral-700 dark:bg-[#242424] dark:text-neutral-100"
+                className="w-full rounded-xl border border-neutral-200 bg-white p-2.5 text-sm text-neutral-900 focus:border-teal-700 focus:outline-none dark:border-neutral-700 dark:bg-[#242424] dark:text-neutral-100"
               />
               <div className="flex justify-end">
                 <button
                   type="submit"
                   disabled={isRefining || !promptDraft.trim()}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-neutral-700 disabled:opacity-50 dark:bg-white dark:text-neutral-950 dark:hover:bg-neutral-200"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-neutral-700 disabled:opacity-50 dark:bg-white dark:text-neutral-950 dark:hover:bg-neutral-200"
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${isRefining ? 'animate-spin' : ''}`} />
-                  <span>{isRefining ? 'Designing...' : 'Regenerate'}</span>
+                  <span>{isRefining ? 'Regenerating...' : 'Regenerate'}</span>
                 </button>
               </div>
             </form>
           )}
         </div>
       </div>
+    </>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/*                                 HTML STUDIO                                */
+/* -------------------------------------------------------------------------- */
+
+function HtmlStudioView({
+  htmlArt,
+  annotating,
+  comments,
+  pendingPin,
+  activeCommentId,
+  onToggleAnnotate,
+  onPlacePin,
+  onRequestComment,
+  onSelectComment,
+  onChange,
+  onClose,
+  onNotify,
+}: {
+  htmlArt: HtmlArtifact;
+  annotating: boolean;
+  comments: ArtifactComment[];
+  pendingPin: PendingAnnotation | null;
+  activeCommentId: string | null;
+  onToggleAnnotate: () => void;
+  onPlacePin: (coords: { x: number; y: number }) => void;
+  onRequestComment: (draft: PendingAnnotation) => void;
+  onSelectComment: (comment: ArtifactComment) => void;
+  onChange: (next: HtmlArtifact) => void;
+  onClose: () => void;
+  onNotify?: (message: string) => void;
+}) {
+  const [viewMode, setViewMode] = useState<'preview' | 'code'>('preview');
+  const [viewport, setViewport] = useState<'desktop' | 'mobile'>('desktop');
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(htmlArt.html);
+      setCopied(true);
+      onNotify?.('HTML copied');
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // ignore
+    }
+  };
+
+  return (
+    <>
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-neutral-200 px-4 py-3 dark:border-neutral-800">
+        <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1 rounded-lg bg-neutral-100 p-1 dark:bg-neutral-800">
+            <button
+              type="button"
+              onClick={() => setViewMode('preview')}
+              aria-pressed={viewMode === 'preview'}
+              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors ${
+                viewMode === 'preview'
+                  ? 'bg-white text-neutral-900 shadow-xs dark:bg-[#2A2A2A] dark:text-white'
+                  : 'text-neutral-600 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-white'
+              }`}
+            >
+              <Eye className="h-3.5 w-3.5" />
+              <span>Preview</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('code')}
+              aria-pressed={viewMode === 'code'}
+              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors ${
+                viewMode === 'code'
+                  ? 'bg-white text-neutral-900 shadow-xs dark:bg-[#2A2A2A] dark:text-white'
+                  : 'text-neutral-600 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-white'
+              }`}
+            >
+              <Code2 className="h-3.5 w-3.5" />
+              <span>Code</span>
+            </button>
+          </div>
+
+          {viewMode === 'preview' && (
+            <div className="hidden items-center gap-0.5 rounded-lg bg-neutral-100 p-1 sm:flex dark:bg-neutral-800">
+              <button
+                type="button"
+                onClick={() => setViewport('desktop')}
+                aria-label="Desktop preview width"
+                aria-pressed={viewport === 'desktop'}
+                className={`rounded-md p-1 transition-colors ${
+                  viewport === 'desktop'
+                    ? 'bg-white text-neutral-900 shadow-xs dark:bg-[#2A2A2A] dark:text-white'
+                    : 'text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-white'
+                }`}
+              >
+                <Monitor className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewport('mobile')}
+                aria-label="Mobile preview width"
+                aria-pressed={viewport === 'mobile'}
+                className={`rounded-md p-1 transition-colors ${
+                  viewport === 'mobile'
+                    ? 'bg-white text-neutral-900 shadow-xs dark:bg-[#2A2A2A] dark:text-white'
+                    : 'text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-white'
+                }`}
+              >
+                <Smartphone className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              if (viewMode === 'code') {
+                onRequestComment({ targetLabel: `HTML code · ${htmlArt.title}` });
+              } else {
+                onToggleAnnotate();
+              }
+            }}
+            aria-pressed={viewMode === 'preview' ? annotating : undefined}
+            aria-label="Annotate HTML page"
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
+              annotating && viewMode === 'preview'
+                ? 'border-teal-700 bg-teal-50 text-teal-800 dark:border-teal-400 dark:bg-teal-950/50 dark:text-teal-300'
+                : 'border-neutral-200 text-neutral-700 hover:bg-neutral-50 dark:border-neutral-700 dark:text-neutral-200 dark:hover:bg-neutral-800'
+            }`}
+          >
+            <MessageSquarePlus className="h-3.5 w-3.5" />
+            <span>{annotating && viewMode === 'preview' ? 'Annotating' : 'Annotate'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleCopy}
+            aria-label="Copy HTML source"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-200 px-2.5 py-1.5 text-xs font-medium whitespace-nowrap text-neutral-700 hover:bg-neutral-50 dark:border-neutral-700 dark:text-neutral-200 dark:hover:bg-neutral-800"
+          >
+            {copied ? <Check className="h-3.5 w-3.5 text-teal-700 dark:text-teal-400" /> : <Copy className="h-3.5 w-3.5" />}
+            <span>{copied ? 'Copied' : 'Copy'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              exportHtmlArtifact(htmlArt);
+              onNotify?.('Downloaded .html');
+            }}
+            aria-label="Download HTML file"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-900 px-3 py-1.5 text-xs font-medium whitespace-nowrap text-white hover:bg-neutral-700 dark:bg-white dark:text-neutral-950 dark:hover:bg-neutral-200"
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>.html</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close HTML Studio"
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-neutral-500 hover:bg-neutral-100 hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      </div>
+
+      {/* Sub-header metadata */}
+      <div className="flex items-center justify-between gap-2 border-b border-neutral-200/70 bg-neutral-50/70 px-4 py-2 text-xs dark:border-neutral-800 dark:bg-[#171717]">
+        <div className="min-w-0">
+          <p className="truncate font-medium text-neutral-800 dark:text-neutral-200">{htmlArt.title}</p>
+          {htmlArt.subtitle && (
+            <p className="truncate text-[11px] text-neutral-500 dark:text-neutral-400">
+              {htmlArt.subtitle}
+            </p>
+          )}
+        </div>
+        <span className="shrink-0 font-mono text-[11px] text-neutral-400 tabular-nums">
+          {htmlArt.html.split('\n').length} lines
+        </span>
+      </div>
+
+      {/* Live Sandboxed Preview or Code Editor */}
+      {viewMode === 'preview' ? (
+        <div className="flex flex-1 flex-col items-center overflow-y-auto bg-neutral-100/80 p-4 dark:bg-[#141414]">
+          <div
+            className={`flex h-full min-h-[460px] w-full flex-col transition-all ${
+              viewport === 'mobile' ? 'max-w-[390px]' : 'max-w-full'
+            }`}
+          >
+            <CanvasAnnotationLayer
+              annotating={annotating}
+              comments={comments}
+              pendingPin={pendingPin}
+              activeCommentId={activeCommentId}
+              onPlacePin={onPlacePin}
+              onSelectComment={onSelectComment}
+            >
+              <div className="h-[calc(100dvh-230px)] min-h-[420px] w-full overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-xs dark:border-neutral-800">
+                <iframe
+                  title={`Live preview of ${htmlArt.title}`}
+                  sandbox="allow-scripts"
+                  srcDoc={htmlArt.html}
+                  className="h-full w-full border-0 bg-white"
+                />
+              </div>
+            </CanvasAnnotationLayer>
+          </div>
+        </div>
+      ) : (
+        <div className="flex-1 overflow-y-auto p-4">
+          <label htmlFor="html-code-editor" className="sr-only">
+            HTML source code
+          </label>
+          <textarea
+            id="html-code-editor"
+            value={htmlArt.html}
+            onChange={(e) => onChange({ ...htmlArt, html: e.target.value, updatedAt: Date.now() })}
+            spellCheck={false}
+            className="h-full min-h-[460px] w-full resize-none rounded-xl border border-neutral-200 bg-neutral-50 p-4 font-mono text-xs leading-relaxed text-neutral-800 focus:border-teal-700 focus:bg-white focus:outline-none dark:border-neutral-700 dark:bg-[#171717] dark:text-neutral-200"
+          />
+        </div>
+      )}
     </>
   );
 }

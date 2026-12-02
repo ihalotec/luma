@@ -2,33 +2,38 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUpRight,
-  Check,
-  ChevronDown,
+  Code2,
   EyeOff,
-  FileText,
+  Folder,
   Image as ImageIcon,
   PanelLeftOpen,
   Paperclip,
   Plus,
   Presentation,
   Upload,
+  X,
 } from 'lucide-react';
 import type {
+  ArtifactComment,
   Attachment,
   ChatMessage,
   ChatThread,
   DocumentArtifact,
-  ReasoningMode,
-  ResponseTone,
+  ProjectColor,
+  ProjectFolder,
   StudioArtifact,
   ToolMode,
   UserSettings,
   VisualArtifact,
 } from './types/chat';
-import { generateThreadTitle } from './utils/chatLogic';
-import { createSeedThreads } from './utils/seedData';
+import {
+  formatArtifactCommentsForChat,
+  generateThreadTitle,
+} from './utils/chatLogic';
+import { createSeedProjects, createSeedThreads } from './utils/seedData';
 import {
   generateDocumentTool,
+  generateHtmlTool,
   generateSlidesTool,
   generateVisualTool,
   streamChatCompletion,
@@ -40,7 +45,8 @@ import { StudioPanel } from './components/StudioPanel';
 import { SettingsModal } from './components/SettingsModal';
 import { LumaMark } from './components/LumaMark';
 
-const STORAGE_THREADS_KEY = 'luma_workspace_threads_v1';
+const STORAGE_THREADS_KEY = 'luma_workspace_threads_v2';
+const STORAGE_PROJECTS_KEY = 'luma_workspace_projects_v1';
 const STORAGE_SETTINGS_KEY = 'luma_workspace_settings_v1';
 const STORAGE_STUDIO_WIDTH_KEY = 'luma_studio_width_v1';
 
@@ -54,6 +60,18 @@ const DEFAULT_SETTINGS: UserSettings = {
   responseTone: 'balanced',
   customInstructions: '',
 };
+
+function loadInitialProjects(): ProjectFolder[] {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_PROJECTS_KEY);
+    if (!raw) return createSeedProjects();
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) return parsed;
+  } catch {
+    // Ignore corrupt storage
+  }
+  return createSeedProjects();
+}
 
 function loadInitialThreads(): ChatThread[] {
   try {
@@ -95,7 +113,7 @@ const STARTER_ACTIONS: Array<{
   toolMode: ToolMode;
   prompt: string;
   opensFilePicker?: boolean;
-  icon: typeof FileText;
+  icon: typeof ImageIcon;
 }> = [
   {
     title: 'Analyze photo or doc',
@@ -106,32 +124,34 @@ const STARTER_ACTIONS: Array<{
     icon: Paperclip,
   },
   {
-    title: 'Write a document',
-    subtitle: 'Draft an editable brief, memo, or report (.docx)',
-    toolMode: 'doc',
-    prompt: 'Write a concise project brief for launching a neighborhood coffee roastery subscription.',
-    icon: FileText,
+    title: 'Create an image',
+    subtitle: 'Design crisp illustrations, posters, or diagrams (.svg / .png)',
+    toolMode: 'visual',
+    prompt: 'Create a minimalist geometric illustration of a quiet coastal lighthouse at dawn.',
+    icon: ImageIcon,
   },
   {
-    title: 'Design a slide deck',
-    subtitle: 'Build slides with live preview and .pptx export',
+    title: 'Design a PPT deck',
+    subtitle: 'Build slides with live preview, annotations, and .pptx export',
     toolMode: 'slides',
     prompt: 'Design a 6-slide presentation on practical habits for deep focus in remote teams.',
     icon: Presentation,
   },
   {
-    title: 'Create a visual',
-    subtitle: 'Generate a clean illustration or diagram (.svg / .png)',
-    toolMode: 'visual',
-    prompt: 'Create a minimalist geometric illustration of a quiet coastal lighthouse at dawn.',
-    icon: ImageIcon,
+    title: 'Build an HTML page',
+    subtitle: 'Create an interactive webpage, prototype, or calculator (.html)',
+    toolMode: 'html',
+    prompt: 'Build a clean interactive pricing comparison card with monthly/annual toggle.',
+    icon: Code2,
   },
 ];
 
 export default function App() {
+  const [projects, setProjects] = useState<ProjectFolder[]>(loadInitialProjects);
   const [threads, setThreads] = useState<ChatThread[]>(loadInitialThreads);
   const [settings, setSettings] = useState<UserSettings>(loadInitialSettings);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [temporaryMessages, setTemporaryMessages] = useState<ChatMessage[]>([]);
   const [isTemporaryMode, setIsTemporaryMode] = useState(false);
 
@@ -139,7 +159,6 @@ export default function App() {
     typeof window !== 'undefined' ? window.innerWidth >= 768 : true
   );
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [modeMenuOpen, setModeMenuOpen] = useState(false);
 
   const [composerValue, setComposerValue] = useState('');
   const [toolMode, setToolMode] = useState<ToolMode>('chat');
@@ -163,7 +182,6 @@ export default function App() {
   const messagesScrollRef = useRef<HTMLDivElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
-  const modeMenuRef = useRef<HTMLDivElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
   const notify = useCallback((message: string) => {
@@ -187,24 +205,14 @@ export default function App() {
     }
   }, [settings.theme]);
 
-  // Close mode dropdown on outside click or Escape
+  // Persist projects
   useEffect(() => {
-    if (!modeMenuOpen) return;
-    const onPointerDown = (e: MouseEvent) => {
-      if (modeMenuRef.current && !modeMenuRef.current.contains(e.target as Node)) {
-        setModeMenuOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setModeMenuOpen(false);
-    };
-    window.addEventListener('mousedown', onPointerDown);
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      window.removeEventListener('mousedown', onPointerDown);
-      window.removeEventListener('keydown', onKeyDown);
-    };
-  }, [modeMenuOpen]);
+    try {
+      window.localStorage.setItem(STORAGE_PROJECTS_KEY, JSON.stringify(projects));
+    } catch {
+      // Ignore storage error
+    }
+  }, [projects]);
 
   // Persist threads (strip large base64 data to avoid exceeding localStorage quota)
   useEffect(() => {
@@ -238,7 +246,7 @@ export default function App() {
     return () => mq.removeEventListener('change', onChange);
   }, []);
 
-  // Auto-collapse sidebar to mini icon rail when Studio opens so Chat and Studio share space cleanly
+  // Auto-collapse sidebar to mini icon rail when Studio opens
   useEffect(() => {
     if (activeArtifactId) {
       setSidebarOpen(false);
@@ -266,6 +274,12 @@ export default function App() {
     () => (isTemporaryMode ? null : threads.find((t) => t.id === activeThreadId) ?? null),
     [threads, activeThreadId, isTemporaryMode]
   );
+
+  const currentProject = useMemo(() => {
+    const projId = activeThread ? activeThread.projectId : activeProjectId;
+    if (!projId) return null;
+    return projects.find((p) => p.id === projId) ?? null;
+  }, [activeThread, activeProjectId, projects]);
 
   const currentMessages = isTemporaryMode ? temporaryMessages : activeThread?.messages ?? [];
 
@@ -330,10 +344,11 @@ export default function App() {
     setShowScrollBottom(distanceFromBottom > 180);
   };
 
-  const handleNewChat = useCallback((nextToolMode: ToolMode = 'chat') => {
+  const handleNewChat = useCallback((nextToolMode: ToolMode = 'chat', projectId: string | null = null) => {
     abortRef.current?.abort();
     setIsBusy(false);
     setActiveThreadId(null);
+    setActiveProjectId(projectId);
     setTemporaryMessages([]);
     setIsTemporaryMode(false);
     setActiveArtifactId(null);
@@ -348,7 +363,7 @@ export default function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        handleNewChat('chat');
+        handleNewChat('chat', null);
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'b') {
         e.preventDefault();
         setSidebarOpen((prev) => !prev);
@@ -440,6 +455,18 @@ export default function App() {
             )
           );
           setActiveArtifactId(artifact.id);
+        } else if (mode === 'html') {
+          const { summary, artifact } = await generateHtmlTool({
+            prompt: promptText,
+            attachments: promptAttachments,
+            signal: controller.signal,
+          });
+          updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
+            msgs.map((m) =>
+              m.id === assistantMsgId ? { ...m, content: summary, artifact, error: undefined } : m
+            )
+          );
+          setActiveArtifactId(artifact.id);
         } else {
           await streamChatCompletion({
             messages: history,
@@ -513,6 +540,7 @@ export default function App() {
       const newThread: ChatThread = {
         id: newThreadId,
         title: generateThreadTitle(trimmed, attachments, toolMode),
+        projectId: activeProjectId,
         createdAt: now,
         updatedAt: now,
         pinned: false,
@@ -621,7 +649,7 @@ export default function App() {
         existingContent: doc.content,
         refinementInstruction: instruction,
       });
-      handleUpdateArtifact({ ...artifact, id: doc.id });
+      handleUpdateArtifact({ ...artifact, id: doc.id, comments: doc.comments });
       notify('Document refined');
     } catch {
       notify('Could not refine document');
@@ -642,13 +670,146 @@ export default function App() {
         style: nextStyle || visual.style,
         aspectRatio: visual.aspectRatio,
       });
-      handleUpdateArtifact({ ...artifact, id: visual.id });
-      notify('Visual updated');
+      handleUpdateArtifact({ ...artifact, id: visual.id, comments: visual.comments });
+      notify('Image updated');
     } catch {
-      notify('Could not regenerate visual');
+      notify('Could not regenerate image');
     } finally {
       setIsRefiningStudio(false);
     }
+  };
+
+  // Send all artifact annotation comments straight into chat and update the artifact
+  const handleSendCommentsToChat = async (
+    artifact: StudioArtifact,
+    openComments: ArtifactComment[]
+  ) => {
+    const formattedPrompt = formatArtifactCommentsForChat(artifact, openComments);
+    if (!formattedPrompt || isBusy || isRefiningStudio) return;
+
+    const now = Date.now();
+    const commentIds = new Set(openComments.map((c) => c.id));
+    const resolvedArtifact: StudioArtifact = {
+      ...artifact,
+      comments: (artifact.comments ?? []).map((c) =>
+        commentIds.has(c.id) ? { ...c, resolved: true } : c
+      ),
+      updatedAt: now,
+    };
+
+    const userMsg: ChatMessage = {
+      id: `msg-u-${now}`,
+      role: 'user',
+      content: formattedPrompt,
+      createdAt: now,
+      toolMode:
+        artifact.type === 'slides'
+          ? 'slides'
+          : artifact.type === 'visual'
+            ? 'visual'
+            : artifact.type === 'html'
+              ? 'html'
+              : 'doc',
+    };
+    const assistantMsg: ChatMessage = {
+      id: `msg-a-${now + 1}`,
+      role: 'assistant',
+      content: '',
+      createdAt: now + 1,
+      toolMode: userMsg.toolMode,
+    };
+
+    // Mark comments resolved on the previous artifact and append new chat turn
+    updateMessagesForSession(activeThreadId, isTemporaryMode, (msgs) => [
+      ...msgs.map((m) => (m.artifact?.id === artifact.id ? { ...m, artifact: resolvedArtifact } : m)),
+      userMsg,
+      assistantMsg,
+    ]);
+
+    setIsBusy(true);
+    setIsRefiningStudio(true);
+
+    try {
+      let summary = '';
+      let nextArtifact: StudioArtifact;
+
+      if (artifact.type === 'document') {
+        const res = await generateDocumentTool({
+          prompt: artifact.title,
+          existingContent: artifact.content,
+          refinementInstruction: formattedPrompt,
+        });
+        summary = res.summary;
+        nextArtifact = res.artifact;
+      } else if (artifact.type === 'slides') {
+        const res = await generateSlidesTool({
+          prompt: artifact.title,
+          slideCount: artifact.slides.length,
+          theme: artifact.theme,
+          existingSlides: artifact.slides,
+          refinementInstruction: formattedPrompt,
+        });
+        summary = res.summary;
+        nextArtifact = res.artifact;
+      } else if (artifact.type === 'visual') {
+        const res = await generateVisualTool({
+          prompt: artifact.prompt,
+          style: artifact.style,
+          aspectRatio: artifact.aspectRatio,
+          existingSvg: artifact.svgMarkup,
+          refinementInstruction: formattedPrompt,
+        });
+        summary = res.summary;
+        nextArtifact = res.artifact;
+      } else {
+        const res = await generateHtmlTool({
+          prompt: artifact.title,
+          existingHtml: artifact.html,
+          refinementInstruction: formattedPrompt,
+        });
+        summary = res.summary;
+        nextArtifact = res.artifact;
+      }
+
+      updateMessagesForSession(activeThreadId, isTemporaryMode, (msgs) =>
+        msgs.map((m) =>
+          m.id === assistantMsg.id
+            ? { ...m, content: summary, artifact: nextArtifact, error: undefined }
+            : m
+        )
+      );
+      setActiveArtifactId(nextArtifact.id);
+      notify('Applied comments and updated artifact');
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Could not apply comments.';
+      updateMessagesForSession(activeThreadId, isTemporaryMode, (msgs) =>
+        msgs.map((m) => (m.id === assistantMsg.id ? { ...m, error: message } : m))
+      );
+    } finally {
+      setIsBusy(false);
+      setIsRefiningStudio(false);
+    }
+  };
+
+  // Or draft all artifact comments into the chatbox so the user can add notes before sending
+  const handleInsertCommentsToComposer = (
+    artifact: StudioArtifact,
+    openComments: ArtifactComment[]
+  ) => {
+    const formatted = formatArtifactCommentsForChat(artifact, openComments);
+    if (!formatted) return;
+    setComposerValue((prev) => (prev.trim() ? `${prev.trim()}\n\n${formatted}` : formatted));
+    setToolMode(
+      artifact.type === 'slides'
+        ? 'slides'
+        : artifact.type === 'visual'
+          ? 'visual'
+          : artifact.type === 'html'
+            ? 'html'
+            : 'doc'
+    );
+    window.setTimeout(() => composerInputRef.current?.focus(), 40);
+    notify('Comments added to chatbox');
   };
 
   const handleSelectThread = (threadId: string) => {
@@ -658,6 +819,7 @@ export default function App() {
     setActiveThreadId(threadId);
 
     const chosen = threads.find((t) => t.id === threadId);
+    setActiveProjectId(chosen?.projectId ?? null);
     const lastArt = chosen
       ? [...chosen.messages].reverse().find((m) => Boolean(m.artifact))?.artifact
       : undefined;
@@ -673,8 +835,52 @@ export default function App() {
     notify('Conversation deleted');
   };
 
+  const handleCreateProject = (name: string, color: ProjectColor) => {
+    const proj: ProjectFolder = {
+      id: `proj-${Date.now()}`,
+      name,
+      color,
+      createdAt: Date.now(),
+    };
+    setProjects((prev) => [proj, ...prev]);
+    notify(`Created project "${name}"`);
+  };
+
+  const handleRenameProject = (projectId: string, nextName: string) => {
+    setProjects((prev) =>
+      prev.map((p) => (p.id === projectId ? { ...p, name: nextName } : p))
+    );
+    notify('Project renamed');
+  };
+
+  const handleDeleteProject = (projectId: string) => {
+    setProjects((prev) => prev.filter((p) => p.id !== projectId));
+    setThreads((prev) =>
+      prev.map((t) => (t.projectId === projectId ? { ...t, projectId: null } : t))
+    );
+    if (activeProjectId === projectId) {
+      setActiveProjectId(null);
+    }
+    notify('Project deleted (chats kept)');
+  };
+
+  const handleMoveThreadToProject = (threadId: string, projectId: string | null) => {
+    setThreads((prev) =>
+      prev.map((t) => (t.id === threadId ? { ...t, projectId } : t))
+    );
+    if (activeThreadId === threadId) {
+      setActiveProjectId(projectId);
+    }
+    if (projectId) {
+      const target = projects.find((p) => p.id === projectId);
+      notify(target ? `Moved to ${target.name}` : 'Moved to project');
+    } else {
+      notify('Removed from project');
+    }
+  };
+
   const handleExportAllData = () => {
-    const blob = new Blob([JSON.stringify({ threads, settings }, null, 2)], {
+    const blob = new Blob([JSON.stringify({ projects, threads, settings }, null, 2)], {
       type: 'application/json',
     });
     const url = URL.createObjectURL(blob);
@@ -731,6 +937,8 @@ export default function App() {
         }}
         onCollapseDesktop={() => setSidebarOpen(false)}
         onExpandDesktop={() => setSidebarOpen(true)}
+        projects={projects}
+        activeProjectId={activeProjectId}
         threads={threads}
         activeThreadId={activeThreadId}
         activeToolMode={toolMode}
@@ -758,6 +966,10 @@ export default function App() {
           notify('Chat renamed');
         }}
         onDeleteThread={handleDeleteThread}
+        onCreateProject={handleCreateProject}
+        onRenameProject={handleRenameProject}
+        onDeleteProject={handleDeleteProject}
+        onMoveThreadToProject={handleMoveThreadToProject}
         onToggleTheme={() =>
           setSettings((prev) => ({
             ...prev,
@@ -769,7 +981,7 @@ export default function App() {
 
       {/* Main Content Area (Chat + Optional Resizable Studio Canvas) */}
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* Minimalist Top Bar — no Studio icon button; opening Studio is via artifact clicks */}
+        {/* Clean Minimalist Top Bar (model selector moved right onto the chatbox) */}
         <header className="no-print flex h-14 shrink-0 items-center justify-between gap-4 border-b border-neutral-200/70 px-3 sm:px-5 dark:border-neutral-800/80">
           <div className="flex min-w-0 items-center gap-2">
             {/* Mobile-only sidebar trigger (desktop uses mini icon rail when collapsed) */}
@@ -785,110 +997,29 @@ export default function App() {
               </button>
             )}
 
-            {/* Refined ChatGPT-style Model/Speed Popover */}
-            <div ref={modeMenuRef} className="relative">
-              <button
-                type="button"
-                onClick={() => setModeMenuOpen((prev) => !prev)}
-                aria-haspopup="menu"
-                aria-expanded={modeMenuOpen}
-                aria-label={`Luma mode, currently ${settings.reasoningMode}`}
-                className="inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-sm font-semibold tracking-tight whitespace-nowrap text-neutral-900 transition-colors hover:bg-neutral-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-100 dark:hover:bg-neutral-800"
-              >
-                <span>Luma</span>
-                <span className="font-normal text-neutral-400 dark:text-neutral-500">·</span>
-                <span className="text-xs font-medium text-neutral-500 capitalize dark:text-neutral-400">
-                  {settings.reasoningMode}
-                </span>
-                <ChevronDown className="h-3.5 w-3.5 text-neutral-400" />
-              </button>
-
-              {modeMenuOpen && (
-                <div
-                  role="menu"
-                  aria-label="Response preferences"
-                  className="absolute top-full left-0 z-40 mt-1.5 w-64 overflow-hidden rounded-2xl border border-neutral-200/90 bg-white p-1.5 shadow-xl dark:border-neutral-700 dark:bg-[#2A2A2A]"
-                >
-                  <p className="px-2.5 pt-1.5 pb-1 text-[11px] font-medium text-neutral-400">
-                    Response speed
-                  </p>
-                  {(
-                    [
-                      {
-                        id: 'fast' as ReasoningMode,
-                        title: 'Fast',
-                        desc: 'Instant answers for everyday chat',
-                      },
-                      {
-                        id: 'deep' as ReasoningMode,
-                        title: 'Deep',
-                        desc: 'Careful reasoning for complex docs & plans',
-                      },
-                    ]
-                  ).map((opt) => {
-                    const active = settings.reasoningMode === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        role="menuitemradio"
-                        aria-checked={active}
-                        onClick={() => {
-                          setSettings((prev) => ({ ...prev, reasoningMode: opt.id }));
-                          setModeMenuOpen(false);
-                        }}
-                        className="flex w-full items-start justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-neutral-100 dark:hover:bg-neutral-700/70"
-                      >
-                        <div>
-                          <p className="text-xs font-medium text-neutral-900 dark:text-neutral-100">
-                            {opt.title}
-                          </p>
-                          <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
-                            {opt.desc}
-                          </p>
-                        </div>
-                        {active && <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-teal-700 dark:text-teal-400" />}
-                      </button>
-                    );
-                  })}
-
-                  <div className="my-1.5 h-px bg-neutral-100 dark:bg-neutral-700" />
-
-                  <p className="px-2.5 pt-1 pb-1.5 text-[11px] font-medium text-neutral-400">
-                    Writing style
-                  </p>
-                  <div className="grid grid-cols-3 gap-1 px-1 pb-1">
-                    {(['concise', 'balanced', 'detailed'] as ResponseTone[]).map((tone) => {
-                      const active = settings.responseTone === tone;
-                      return (
-                        <button
-                          key={tone}
-                          type="button"
-                          onClick={() => {
-                            setSettings((prev) => ({ ...prev, responseTone: tone }));
-                            setModeMenuOpen(false);
-                          }}
-                          className={`rounded-lg py-1.5 text-xs font-medium capitalize transition-colors ${
-                            active
-                              ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-950'
-                              : 'text-neutral-600 hover:bg-neutral-100 dark:text-neutral-300 dark:hover:bg-neutral-700'
-                          }`}
-                        >
-                          {tone}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
+            {/* Clean Breadcrumb: Luma / Project / Thread */}
+            <div className="flex min-w-0 items-center gap-2 text-sm">
+              <span className="font-semibold tracking-tight whitespace-nowrap text-neutral-900 dark:text-neutral-100">
+                Luma
+              </span>
+              {currentProject && (
+                <>
+                  <span className="text-neutral-300 dark:text-neutral-700">/</span>
+                  <span className="inline-flex max-w-[160px] items-center gap-1.5 truncate text-xs font-medium text-neutral-600 dark:text-neutral-300">
+                    <Folder className="h-3.5 w-3.5 shrink-0 text-teal-700 dark:text-teal-400" />
+                    <span className="truncate">{currentProject.name}</span>
+                  </span>
+                </>
+              )}
+              {activeThread && (
+                <>
+                  <span className="hidden text-neutral-300 sm:inline dark:text-neutral-700">/</span>
+                  <span className="hidden max-w-[260px] truncate text-xs text-neutral-500 sm:inline dark:text-neutral-400">
+                    {activeThread.title}
+                  </span>
+                </>
               )}
             </div>
-
-            {/* Subtle active thread title when inside a conversation */}
-            {activeThread && (
-              <span className="hidden max-w-[260px] truncate border-l border-neutral-200 pl-3 text-xs text-neutral-500 lg:inline dark:border-neutral-700 dark:text-neutral-400">
-                {activeThread.title}
-              </span>
-            )}
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
@@ -903,6 +1034,7 @@ export default function App() {
                 } else {
                   setIsTemporaryMode(true);
                   setActiveThreadId(null);
+                  setActiveProjectId(null);
                   setTemporaryMessages([]);
                   setActiveArtifactId(null);
                   notify('Temporary chat — not saved');
@@ -923,7 +1055,7 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => handleNewChat('chat')}
+              onClick={() => handleNewChat('chat', activeProjectId)}
               aria-label="New chat"
               title="New chat (⌘K)"
               className="flex h-9 w-9 items-center justify-center rounded-lg text-neutral-600 transition-colors hover:bg-neutral-100 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white"
@@ -944,11 +1076,24 @@ export default function App() {
                     <div className="mb-3.5 flex h-10 w-10 items-center justify-center rounded-2xl border border-neutral-200/90 bg-neutral-50 text-teal-700 dark:border-neutral-800 dark:bg-[#2A2A2A] dark:text-teal-400">
                       <LumaMark className="h-5 w-5" />
                     </div>
-                    {isTemporaryMode && (
+                    {isTemporaryMode ? (
                       <p className="mb-1.5 text-xs font-medium text-neutral-500 dark:text-neutral-400">
                         Temporary chat · Not saved to sidebar history
                       </p>
-                    )}
+                    ) : currentProject ? (
+                      <div className="mb-1.5 inline-flex items-center gap-1.5 text-xs font-medium text-teal-700 dark:text-teal-400">
+                        <Folder className="h-3.5 w-3.5" />
+                        <span>New chat in {currentProject.name}</span>
+                        <button
+                          type="button"
+                          onClick={() => setActiveProjectId(null)}
+                          aria-label="Clear active project"
+                          className="rounded p-0.5 text-neutral-400 hover:bg-neutral-100 hover:text-neutral-700 dark:hover:bg-neutral-800 dark:hover:text-neutral-200"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </div>
+                    ) : null}
                     <h1 className="text-3xl font-semibold tracking-tight text-balance text-neutral-900 sm:text-[2.125rem] dark:text-neutral-100">
                       What can I help with?
                     </h1>
@@ -959,6 +1104,14 @@ export default function App() {
                     onChange={setComposerValue}
                     toolMode={toolMode}
                     onToolModeChange={setToolMode}
+                    reasoningMode={settings.reasoningMode}
+                    onReasoningModeChange={(mode) =>
+                      setSettings((prev) => ({ ...prev, reasoningMode: mode }))
+                    }
+                    responseTone={settings.responseTone}
+                    onResponseToneChange={(tone) =>
+                      setSettings((prev) => ({ ...prev, responseTone: tone }))
+                    }
                     visualAspectRatio={visualAspectRatio}
                     onVisualAspectRatioChange={setVisualAspectRatio}
                     slideCount={slideCount}
@@ -1053,6 +1206,14 @@ export default function App() {
                     onChange={setComposerValue}
                     toolMode={toolMode}
                     onToolModeChange={setToolMode}
+                    reasoningMode={settings.reasoningMode}
+                    onReasoningModeChange={(mode) =>
+                      setSettings((prev) => ({ ...prev, reasoningMode: mode }))
+                    }
+                    responseTone={settings.responseTone}
+                    onResponseToneChange={(tone) =>
+                      setSettings((prev) => ({ ...prev, responseTone: tone }))
+                    }
                     visualAspectRatio={visualAspectRatio}
                     onVisualAspectRatioChange={setVisualAspectRatio}
                     slideCount={slideCount}
@@ -1106,7 +1267,7 @@ export default function App() {
             </div>
           )}
 
-          {/* Split Interactive Studio Pane (Docs, Slides, Visuals) */}
+          {/* Split Interactive Studio Pane (Image, PPT, HTML, Docs + Annotations) */}
           {activeArtifact && (
             <StudioPanel
               artifact={activeArtifact}
@@ -1115,6 +1276,8 @@ export default function App() {
               onClose={() => setActiveArtifactId(null)}
               onRefineDocument={handleRefineDocument}
               onIterateVisual={handleIterateVisual}
+              onSendCommentsToChat={handleSendCommentsToChat}
+              onInsertCommentsToComposer={handleInsertCommentsToComposer}
               onNotify={notify}
               isRefining={isRefiningStudio}
             />
@@ -1158,11 +1321,13 @@ export default function App() {
         onUpdateSettings={(patch) => setSettings((prev) => ({ ...prev, ...patch }))}
         onExportData={handleExportAllData}
         onResetDemoData={() => {
+          setProjects(createSeedProjects());
           setThreads(createSeedThreads());
           setActiveThreadId(null);
+          setActiveProjectId(null);
           setActiveArtifactId(null);
           setSettingsOpen(false);
-          notify('Example conversations restored');
+          notify('Example projects & chats restored');
         }}
         onClearAllThreads={() => {
           setThreads([]);

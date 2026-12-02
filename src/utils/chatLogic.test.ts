@@ -3,14 +3,16 @@ import assert from 'node:assert/strict';
 import {
   computeDocumentStats,
   filterThreads,
+  formatArtifactCommentsForChat,
   formatFileSize,
   generateThreadTitle,
   groupThreadsByRecency,
   matchPromptTemplates,
+  partitionThreadsByProject,
   reorderSlides,
   validateFileForAttachment,
 } from './chatLogic';
-import type { ChatThread, SlideItem } from '../types/chat';
+import type { ChatThread, HtmlArtifact, SlideItem } from '../types/chat';
 
 test('validateFileForAttachment accepts valid images and documents and rejects oversized or unsupported files', () => {
   const png = validateFileForAttachment({ name: 'photo.png', type: 'image/png', size: 1024 }, 0);
@@ -31,9 +33,9 @@ test('validateFileForAttachment accepts valid images and documents and rejects o
   assert.equal(maxCount.valid, false);
 });
 
-test('generateThreadTitle formats user prompt cleanly and handles attachment-only prompts', () => {
+test('generateThreadTitle formats user prompt cleanly and handles attachment-only and HTML prompts', () => {
   assert.equal(generateThreadTitle('   draft a launch memo for q4   '), 'Draft a launch memo for q4');
-  assert.equal(generateThreadTitle('/slides quarterly revenue summary'), 'Quarterly revenue summary');
+  assert.equal(generateThreadTitle('/ppt quarterly revenue summary'), 'Quarterly revenue summary');
   assert.equal(
     generateThreadTitle('', [
       { id: '1', name: 'receipt.jpg', mimeType: 'image/jpeg', size: 500, kind: 'image' },
@@ -41,6 +43,7 @@ test('generateThreadTitle formats user prompt cleanly and handles attachment-onl
     'Review: receipt.jpg'
   );
   assert.equal(generateThreadTitle('', [], 'slides'), 'New Presentation');
+  assert.equal(generateThreadTitle('', [], 'html'), 'New HTML Page');
 });
 
 test('groupThreadsByRecency separates pinned, today, yesterday, previous 7 days, and older', () => {
@@ -73,6 +76,59 @@ test('groupThreadsByRecency separates pinned, today, yesterday, previous 7 days,
     ['Pinned', 'Today', 'Yesterday', 'Previous 7 days', 'Older']
   );
   assert.equal(groups[0].threads[0].id, 'pinned');
+});
+
+test('partitionThreadsByProject groups threads into valid projects and leaves orphans ungrouped', () => {
+  const threads: ChatThread[] = [
+    { id: 't1', title: 'A', projectId: 'p1', createdAt: 1, updatedAt: 100, pinned: false, messages: [] },
+    { id: 't2', title: 'B', projectId: 'p1', createdAt: 2, updatedAt: 50, pinned: true, messages: [] },
+    { id: 't3', title: 'C', projectId: 'deleted-proj', createdAt: 3, updatedAt: 80, pinned: false, messages: [] },
+    { id: 't4', title: 'D', projectId: null, createdAt: 4, updatedAt: 90, pinned: false, messages: [] },
+  ];
+
+  const result = partitionThreadsByProject(threads, new Set(['p1']));
+  assert.deepEqual(
+    result.byProject.p1.map((t) => t.id),
+    ['t2', 't1']
+  );
+  assert.deepEqual(
+    result.ungrouped.map((t) => t.id),
+    ['t4', 't3']
+  );
+});
+
+test('formatArtifactCommentsForChat compiles open comments cleanly and ignores resolved ones', () => {
+  const htmlArt: HtmlArtifact = {
+    id: 'h1',
+    type: 'html',
+    title: 'Pricing Card',
+    subtitle: 'Interactive toggle',
+    html: '<html></html>',
+    updatedAt: 1,
+  };
+
+  const text = formatArtifactCommentsForChat(htmlArt, [
+    {
+      id: 'c1',
+      x: 42,
+      y: 28,
+      targetLabel: 'HTML pin #1',
+      body: 'Make the CTA button larger',
+      createdAt: 1,
+      resolved: false,
+    },
+    {
+      id: 'c2',
+      targetLabel: 'HTML pin #2',
+      body: 'Already handled',
+      createdAt: 2,
+      resolved: true,
+    },
+  ]);
+
+  assert.match(text, /HTML page "Pricing Card"/);
+  assert.match(text, /1\. \[HTML pin #1 at \(42%, 28%\)\]: Make the CTA button larger/);
+  assert.doesNotMatch(text, /Already handled/);
 });
 
 test('filterThreads searches both titles and message content case-insensitively', () => {
@@ -124,12 +180,15 @@ test('reorderSlides moves slides cleanly and ignores out-of-bounds indices', () 
   );
 });
 
-test('matchPromptTemplates filters slash commands accurately', () => {
+test('matchPromptTemplates filters slash commands including /ppt and /html accurately', () => {
   assert.equal(matchPromptTemplates('hello').length, 0);
-  assert.ok(matchPromptTemplates('/').length >= 4);
-  const slidesMatches = matchPromptTemplates('/sl');
-  assert.equal(slidesMatches.length, 1);
-  assert.equal(slidesMatches[0].toolMode, 'slides');
+  assert.ok(matchPromptTemplates('/').length >= 5);
+  const pptMatches = matchPromptTemplates('/pp');
+  assert.equal(pptMatches.length, 1);
+  assert.equal(pptMatches[0].toolMode, 'slides');
+  const htmlMatches = matchPromptTemplates('/ht');
+  assert.equal(htmlMatches.length, 1);
+  assert.equal(htmlMatches[0].toolMode, 'html');
 });
 
 test('formatFileSize renders B, KB, and MB cleanly', () => {
