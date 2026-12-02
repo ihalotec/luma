@@ -1,0 +1,8 @@
+{
+  "name": "Luma",
+  "description": "A streamlined, minimalist AI chat workspace for everyday conversation, photo and document Q&A, document drafting, slide deck design, and visual creation.",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

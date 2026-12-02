@@ -1,0 +1,384 @@
+import { useState } from 'react';
+import {
+  AlertCircle,
+  Check,
+  Copy,
+  FileText,
+  Image as ImageIcon,
+  Pencil,
+  Presentation,
+  RotateCcw,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
+import type { ChatMessage, StudioArtifact } from '../types/chat';
+import { computeDocumentStats, formatFileSize } from '../utils/chatLogic';
+import { sanitizeSvgMarkup, svgToDataUrl } from '../utils/svgSanitizer';
+import { MarkdownRenderer } from './MarkdownRenderer';
+
+interface MessageListProps {
+  messages: ChatMessage[];
+  isStreaming: boolean;
+  activeArtifactId: string | null;
+  onOpenArtifact: (artifact: StudioArtifact) => void;
+  onRegenerate: (assistantMessageId: string) => void;
+  onEditUserMessage: (messageId: string, nextContent: string) => void;
+}
+
+export function MessageList({
+  messages,
+  isStreaming,
+  activeArtifactId,
+  onOpenArtifact,
+  onRegenerate,
+  onEditUserMessage,
+}: MessageListProps) {
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [speakingId, setSpeakingId] = useState<string | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState('');
+  const [lightboxImage, setLightboxImage] = useState<{ src: string; name: string } | null>(null);
+
+  const handleCopy = async (id: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(id);
+      window.setTimeout(() => setCopiedId(null), 1800);
+    } catch {
+      // Clipboard blocked
+    }
+  };
+
+  const handleSpeak = (id: string, text: string) => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    if (speakingId === id) {
+      window.speechSynthesis.cancel();
+      setSpeakingId(null);
+      return;
+    }
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(text.replace(/[#*_`]/g, ''));
+    utterance.onend = () => setSpeakingId(null);
+    utterance.onerror = () => setSpeakingId(null);
+    setSpeakingId(id);
+    window.speechSynthesis.speak(utterance);
+  };
+
+  return (
+    <div className="mx-auto w-full max-w-3xl space-y-6 px-4 pt-6 pb-8 sm:px-6">
+      {messages.map((msg, idx) => {
+        const isLast = idx === messages.length - 1;
+        const isCurrentlyStreaming = isStreaming && isLast && msg.role === 'assistant';
+
+        if (msg.role === 'user') {
+          const isEditing = editingId === msg.id;
+
+          return (
+            <div key={msg.id} className="group flex flex-col items-end">
+              {isEditing ? (
+                <div className="w-full max-w-[85%] rounded-2xl border border-neutral-300 bg-white p-3 dark:border-neutral-600 dark:bg-[#2A2A2A]">
+                  <label htmlFor={`edit-msg-${msg.id}`} className="sr-only">
+                    Edit message
+                  </label>
+                  <textarea
+                    id={`edit-msg-${msg.id}`}
+                    rows={3}
+                    value={editDraft}
+                    onChange={(e) => setEditDraft(e.target.value)}
+                    className="w-full resize-none bg-transparent text-[15px] leading-relaxed text-neutral-900 focus:outline-none dark:text-neutral-100"
+                  />
+                  <div className="mt-2 flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setEditingId(null)}
+                      className="rounded-lg px-3 py-1.5 text-xs font-medium text-neutral-600 hover:bg-neutral-100 dark:text-neutral-300 dark:hover:bg-neutral-700"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const trimmed = editDraft.trim();
+                        if (trimmed) {
+                          onEditUserMessage(msg.id, trimmed);
+                        }
+                        setEditingId(null);
+                      }}
+                      className="rounded-lg bg-neutral-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-neutral-700 dark:bg-white dark:text-neutral-950 dark:hover:bg-neutral-200"
+                    >
+                      Save & send
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  {/* Attached files */}
+                  {msg.attachments && msg.attachments.length > 0 && (
+                    <div className="mb-2 flex max-w-[85%] flex-wrap justify-end gap-2">
+                      {msg.attachments.map((att) =>
+                        att.kind === 'image' && att.previewUrl ? (
+                          <button
+                            key={att.id}
+                            type="button"
+                            onClick={() => setLightboxImage({ src: att.previewUrl!, name: att.name })}
+                            aria-label={`View attached image ${att.name}`}
+                            className="overflow-hidden rounded-2xl border border-neutral-200 transition-opacity hover:opacity-90 dark:border-neutral-700"
+                          >
+                            <img
+                              src={att.previewUrl}
+                              alt={att.name}
+                              className="max-h-48 max-w-[240px] object-cover"
+                            />
+                          </button>
+                        ) : (
+                          <div
+                            key={att.id}
+                            className="flex items-center gap-2 rounded-xl border border-neutral-200 bg-neutral-50 px-3 py-2 text-xs text-neutral-700 dark:border-neutral-700 dark:bg-[#2A2A2A] dark:text-neutral-200"
+                          >
+                            <FileText className="h-4 w-4 shrink-0 text-neutral-500" />
+                            <span className="max-w-[180px] truncate font-medium">{att.name}</span>
+                            <span className="font-mono text-[11px] text-neutral-400 tabular-nums">
+                              {formatFileSize(att.size)}
+                            </span>
+                          </div>
+                        )
+                      )}
+                    </div>
+                  )}
+
+                  {msg.content && (
+                    <div className="max-w-[85%] rounded-3xl bg-[#F4F4F4] px-4 py-2.5 text-[15px] leading-relaxed whitespace-pre-wrap text-neutral-900 dark:bg-[#2F2F2F] dark:text-[#ECECEC]">
+                      {msg.content}
+                    </div>
+                  )}
+
+                  <div className="mt-1 flex items-center gap-1 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingId(msg.id);
+                        setEditDraft(msg.content);
+                      }}
+                      aria-label="Edit message"
+                      title="Edit message"
+                      className="rounded-lg p-1.5 text-neutral-400 hover:bg-neutral-100 hover:text-neutral-800 dark:hover:bg-neutral-800 dark:hover:text-neutral-200"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleCopy(msg.id, msg.content)}
+                      aria-label="Copy message"
+                      title="Copy"
+                      className="rounded-lg p-1.5 text-neutral-400 hover:bg-neutral-100 hover:text-neutral-800 dark:hover:bg-neutral-800 dark:hover:text-neutral-200"
+                    >
+                      {copiedId === msg.id ? <Check className="h-3.5 w-3.5 text-teal-700 dark:text-teal-400" /> : <Copy className="h-3.5 w-3.5" />}
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          );
+        }
+
+        // Assistant message
+        return (
+          <article key={msg.id} className="group flex flex-col items-start">
+            <div className="w-full min-w-0 text-neutral-900 dark:text-[#ECECEC]">
+              {msg.error ? (
+                <div
+                  role="alert"
+                  className="flex items-start gap-3 rounded-2xl border border-red-200 bg-red-50/80 px-4 py-3 text-sm text-red-800 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-300"
+                >
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <div className="min-w-0 flex-1">
+                    <p className="font-medium">Could not complete response</p>
+                    <p className="mt-0.5 text-xs opacity-90">{msg.error}</p>
+                    <button
+                      type="button"
+                      onClick={() => onRegenerate(msg.id)}
+                      className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-red-300 bg-white px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50 dark:border-red-800 dark:bg-red-950/60 dark:text-red-200 dark:hover:bg-red-900/50"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      <span>Try again</span>
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  {msg.content ? (
+                    <MarkdownRenderer content={msg.content} />
+                  ) : isCurrentlyStreaming ? (
+                    <div className="flex items-center gap-2 py-2 text-sm text-neutral-500 dark:text-neutral-400">
+                      <span>Thinking...</span>
+                    </div>
+                  ) : null}
+
+                  {/* Studio Artifact Card (Document, Slide Deck, or Visual) */}
+                  {msg.artifact && (
+                    <ArtifactCard
+                      artifact={msg.artifact}
+                      isActive={activeArtifactId === msg.artifact.id}
+                      onOpen={() => onOpenArtifact(msg.artifact!)}
+                    />
+                  )}
+                </>
+              )}
+            </div>
+
+            {/* Quiet Action Bar */}
+            {!isCurrentlyStreaming && !msg.error && msg.content && (
+              <div className="mt-2 flex items-center gap-1 text-neutral-400">
+                <button
+                  type="button"
+                  onClick={() => handleCopy(msg.id, msg.content)}
+                  aria-label="Copy response"
+                  title="Copy"
+                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs transition-colors hover:bg-neutral-100 hover:text-neutral-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:hover:bg-neutral-800 dark:hover:text-neutral-200"
+                >
+                  {copiedId === msg.id ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-teal-700 dark:text-teal-400" />
+                      <span className="text-teal-700 dark:text-teal-400">Copied</span>
+                    </>
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onRegenerate(msg.id)}
+                  aria-label="Regenerate response"
+                  title="Regenerate"
+                  className="rounded-lg p-1.5 transition-colors hover:bg-neutral-100 hover:text-neutral-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:hover:bg-neutral-800 dark:hover:text-neutral-200"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSpeak(msg.id, msg.content)}
+                  aria-label={speakingId === msg.id ? 'Stop reading aloud' : 'Read response aloud'}
+                  title={speakingId === msg.id ? 'Stop reading' : 'Read aloud'}
+                  className="rounded-lg p-1.5 transition-colors hover:bg-neutral-100 hover:text-neutral-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:hover:bg-neutral-800 dark:hover:text-neutral-200"
+                >
+                  {speakingId === msg.id ? <VolumeX className="h-3.5 w-3.5 text-teal-700 dark:text-teal-400" /> : <Volume2 className="h-3.5 w-3.5" />}
+                </button>
+              </div>
+            )}
+          </article>
+        );
+      })}
+
+      {/* Image Lightbox */}
+      {lightboxImage && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Preview of ${lightboxImage.name}`}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-6"
+        >
+          <div className="relative max-h-[90vh] max-w-4xl">
+            <button
+              type="button"
+              onClick={() => setLightboxImage(null)}
+              aria-label="Close image preview"
+              className="absolute -top-10 right-0 rounded-full bg-white/15 p-2 text-white hover:bg-white/25"
+            >
+              <X className="h-5 w-5" />
+            </button>
+            <img
+              src={lightboxImage.src}
+              alt={lightboxImage.name}
+              className="max-h-[85vh] rounded-xl object-contain"
+            />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ArtifactCard({
+  artifact,
+  isActive,
+  onOpen,
+}: {
+  artifact: StudioArtifact;
+  isActive: boolean;
+  onOpen: () => void;
+}) {
+  if (artifact.type === 'visual') {
+    const safeSvg = sanitizeSvgMarkup(artifact.svgMarkup, artifact.aspectRatio);
+    return (
+      <button
+        type="button"
+        onClick={onOpen}
+        aria-label={`Open visual ${artifact.title} in Visual Studio`}
+        className={`mt-4 flex w-full max-w-sm flex-col overflow-hidden rounded-2xl border text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 ${
+          isActive
+            ? 'border-teal-700/70 bg-neutral-50 dark:border-teal-400/60 dark:bg-[#2A2A2A]'
+            : 'border-neutral-200 bg-white hover:border-neutral-300 dark:border-neutral-700 dark:bg-[#262626] dark:hover:border-neutral-600'
+        }`}
+      >
+        <div className="aspect-4/3 max-h-56 w-full overflow-hidden border-b border-neutral-200/80 bg-neutral-100 dark:border-neutral-700 dark:bg-neutral-900">
+          <img
+            src={svgToDataUrl(safeSvg)}
+            alt={artifact.title}
+            className="h-full w-full object-contain"
+          />
+        </div>
+        <div className="flex items-center justify-between gap-3 px-4 py-3">
+          <div className="min-w-0">
+            <p className="truncate text-sm font-semibold text-neutral-900 dark:text-neutral-100">
+              {artifact.title}
+            </p>
+            <p className="mt-0.5 text-xs text-neutral-500 dark:text-neutral-400">
+              {artifact.style} · {artifact.aspectRatio}
+            </p>
+          </div>
+          <span className="shrink-0 text-xs font-medium text-teal-700 dark:text-teal-400">
+            Open studio
+          </span>
+        </div>
+      </button>
+    );
+  }
+
+  const meta =
+    artifact.type === 'slides'
+      ? `${artifact.slides.length} slides · PowerPoint ready`
+      : `${computeDocumentStats(artifact.content).words} words · ${artifact.category}`;
+
+  const Icon = artifact.type === 'slides' ? Presentation : artifact.type === 'document' ? FileText : ImageIcon;
+
+  return (
+    <button
+      type="button"
+      onClick={onOpen}
+      aria-label={`Open ${artifact.title} in studio`}
+      className={`mt-4 flex w-full max-w-lg items-center justify-between gap-4 rounded-2xl border px-4 py-3.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 ${
+        isActive
+          ? 'border-teal-700/70 bg-neutral-50 dark:border-teal-400/60 dark:bg-[#2A2A2A]'
+          : 'border-neutral-200 bg-white hover:border-neutral-300 dark:border-neutral-700 dark:bg-[#262626] dark:hover:border-neutral-600'
+      }`}
+    >
+      <div className="flex min-w-0 items-center gap-3.5">
+        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-neutral-100 text-neutral-800 dark:bg-neutral-800 dark:text-neutral-200">
+          <Icon className="h-5 w-5" />
+        </div>
+        <div className="min-w-0">
+          <p className="truncate text-sm font-semibold text-neutral-900 dark:text-neutral-100">
+            {artifact.title}
+          </p>
+          <p className="mt-0.5 truncate text-xs text-neutral-500 tabular-nums dark:text-neutral-400">
+            {meta}
+          </p>
+        </div>
+      </div>
+      <span className="shrink-0 text-xs font-medium whitespace-nowrap text-teal-700 dark:text-teal-400">
+        {isActive ? 'Viewing' : 'Open'}
+      </span>
+    </button>
+  );
+}

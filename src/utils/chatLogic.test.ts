@@ -1,0 +1,139 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  computeDocumentStats,
+  filterThreads,
+  formatFileSize,
+  generateThreadTitle,
+  groupThreadsByRecency,
+  matchPromptTemplates,
+  reorderSlides,
+  validateFileForAttachment,
+} from './chatLogic';
+import type { ChatThread, SlideItem } from '../types/chat';
+
+test('validateFileForAttachment accepts valid images and documents and rejects oversized or unsupported files', () => {
+  const png = validateFileForAttachment({ name: 'photo.png', type: 'image/png', size: 1024 }, 0);
+  assert.equal(png.valid, true);
+  assert.equal(png.kind, 'image');
+
+  const md = validateFileForAttachment({ name: 'notes.md', type: '', size: 512 }, 1);
+  assert.equal(md.valid, true);
+  assert.equal(md.kind, 'document');
+
+  const tooBig = validateFileForAttachment({ name: 'huge.pdf', type: 'application/pdf', size: 12 * 1024 * 1024 }, 0);
+  assert.equal(tooBig.valid, false);
+
+  const unsupported = validateFileForAttachment({ name: 'archive.exe', type: 'application/x-msdownload', size: 400 }, 0);
+  assert.equal(unsupported.valid, false);
+
+  const maxCount = validateFileForAttachment({ name: 'extra.png', type: 'image/png', size: 400 }, 4);
+  assert.equal(maxCount.valid, false);
+});
+
+test('generateThreadTitle formats user prompt cleanly and handles attachment-only prompts', () => {
+  assert.equal(generateThreadTitle('   draft a launch memo for q4   '), 'Draft a launch memo for q4');
+  assert.equal(generateThreadTitle('/slides quarterly revenue summary'), 'Quarterly revenue summary');
+  assert.equal(
+    generateThreadTitle('', [
+      { id: '1', name: 'receipt.jpg', mimeType: 'image/jpeg', size: 500, kind: 'image' },
+    ]),
+    'Review: receipt.jpg'
+  );
+  assert.equal(generateThreadTitle('', [], 'slides'), 'New Presentation');
+});
+
+test('groupThreadsByRecency separates pinned, today, yesterday, previous 7 days, and older', () => {
+  const now = new Date('2026-12-02T14:00:00Z').getTime();
+  const hour = 60 * 60 * 1000;
+  const day = 24 * hour;
+
+  const makeThread = (id: string, updatedAt: number, pinned = false): ChatThread => ({
+    id,
+    title: id,
+    createdAt: updatedAt,
+    updatedAt,
+    pinned,
+    messages: [],
+  });
+
+  const groups = groupThreadsByRecency(
+    [
+      makeThread('older', now - 14 * day),
+      makeThread('pinned', now - 10 * day, true),
+      makeThread('today', now - 1 * hour),
+      makeThread('yesterday', now - 1 * day),
+      makeThread('week', now - 4 * day),
+    ],
+    now
+  );
+
+  assert.deepEqual(
+    groups.map((g) => g.label),
+    ['Pinned', 'Today', 'Yesterday', 'Previous 7 days', 'Older']
+  );
+  assert.equal(groups[0].threads[0].id, 'pinned');
+});
+
+test('filterThreads searches both titles and message content case-insensitively', () => {
+  const threads: ChatThread[] = [
+    {
+      id: '1',
+      title: 'Budget Review',
+      createdAt: 1,
+      updatedAt: 1,
+      pinned: false,
+      messages: [{ id: 'm1', role: 'user', content: 'Analyze Q3 travel costs', createdAt: 1 }],
+    },
+    {
+      id: '2',
+      title: 'Design Notes',
+      createdAt: 2,
+      updatedAt: 2,
+      pinned: false,
+      messages: [{ id: 'm2', role: 'user', content: 'Typography hierarchy', createdAt: 2 }],
+    },
+  ];
+
+  assert.equal(filterThreads(threads, 'travel').length, 1);
+  assert.equal(filterThreads(threads, 'DESIGN').length, 1);
+  assert.equal(filterThreads(threads, '').length, 2);
+});
+
+test('computeDocumentStats calculates words, characters, and reading time accurately', () => {
+  const stats = computeDocumentStats('## Heading\n\nOne two three four five.');
+  assert.equal(stats.words, 6);
+  assert.equal(stats.readingMinutes, 1);
+  assert.ok(stats.characters > 20);
+});
+
+test('reorderSlides moves slides cleanly and ignores out-of-bounds indices', () => {
+  const slides: SlideItem[] = [
+    { id: 'a', layout: 'title', title: 'A' },
+    { id: 'b', layout: 'bullets', title: 'B' },
+    { id: 'c', layout: 'closing', title: 'C' },
+  ];
+
+  assert.deepEqual(
+    reorderSlides(slides, 0, 2).map((s) => s.id),
+    ['b', 'c', 'a']
+  );
+  assert.deepEqual(
+    reorderSlides(slides, -1, 2).map((s) => s.id),
+    ['a', 'b', 'c']
+  );
+});
+
+test('matchPromptTemplates filters slash commands accurately', () => {
+  assert.equal(matchPromptTemplates('hello').length, 0);
+  assert.ok(matchPromptTemplates('/').length >= 4);
+  const slidesMatches = matchPromptTemplates('/sl');
+  assert.equal(slidesMatches.length, 1);
+  assert.equal(slidesMatches[0].toolMode, 'slides');
+});
+
+test('formatFileSize renders B, KB, and MB cleanly', () => {
+  assert.equal(formatFileSize(500), '500 B');
+  assert.equal(formatFileSize(2048), '2.0 KB');
+  assert.equal(formatFileSize(1024 * 1024 * 2.5), '2.5 MB');
+});

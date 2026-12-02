@@ -1,0 +1,218 @@
+import type {
+  Attachment,
+  ChatMessage,
+  DocumentArtifact,
+  ReasoningMode,
+  ResponseTone,
+  SlideDeckArtifact,
+  SlideThemeId,
+  VisualArtifact,
+} from '../types/chat';
+
+interface StreamChatParams {
+  messages: ChatMessage[];
+  reasoningMode: ReasoningMode;
+  responseTone: ResponseTone;
+  customInstructions: string;
+  signal?: AbortSignal;
+  onDelta: (chunk: string) => void;
+}
+
+function serializeAttachments(attachments?: Attachment[]) {
+  if (!attachments || attachments.length === 0) return [];
+  return attachments.map((att) => ({
+    name: att.name,
+    mimeType: att.mimeType,
+    base64Data: att.base64Data,
+    textContent: att.textContent,
+  }));
+}
+
+export async function streamChatCompletion({
+  messages,
+  reasoningMode,
+  responseTone,
+  customInstructions,
+  signal,
+  onDelta,
+}: StreamChatParams): Promise<string> {
+  const response = await fetch('/api/chat/stream', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal,
+    body: JSON.stringify({
+      messages: messages.map((m) => ({
+        role: m.role,
+        content: m.content,
+        attachments: serializeAttachments(m.attachments),
+      })),
+      reasoningMode,
+      responseTone,
+      customInstructions,
+    }),
+  });
+
+  if (!response.ok) {
+    let errorMsg = `Request failed (${response.status}).`;
+    try {
+      const payload = await response.json();
+      if (payload?.error) errorMsg = payload.error;
+    } catch {
+      // Ignore parse error on non-JSON failure
+    }
+    throw new Error(errorMsg);
+  }
+
+  const reader = response.body?.getReader();
+  if (!reader) {
+    throw new Error('Streaming response body unavailable.');
+  }
+
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let fullText = '';
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    const events = buffer.split('\n\n');
+    buffer = events.pop() ?? '';
+
+    for (const rawEvent of events) {
+      const line = rawEvent
+        .split('\n')
+        .find((l) => l.startsWith('data: '));
+      if (!line) continue;
+
+      const jsonText = line.slice(6).trim();
+      if (!jsonText) continue;
+
+      const parsed = JSON.parse(jsonText) as { delta?: string; done?: boolean; error?: string };
+      if (parsed.error) {
+        throw new Error(parsed.error);
+      }
+      if (parsed.delta) {
+        fullText += parsed.delta;
+        onDelta(parsed.delta);
+      }
+    }
+  }
+
+  return fullText;
+}
+
+export async function generateDocumentTool(params: {
+  prompt: string;
+  existingContent?: string;
+  refinementInstruction?: string;
+  attachments?: Attachment[];
+  signal?: AbortSignal;
+}): Promise<{ summary: string; artifact: DocumentArtifact }> {
+  const response = await fetch('/api/tools/document', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal: params.signal,
+    body: JSON.stringify({
+      prompt: params.prompt,
+      existingContent: params.existingContent,
+      refinementInstruction: params.refinementInstruction,
+      attachments: serializeAttachments(params.attachments),
+    }),
+  });
+
+  const payload = await response.json();
+  if (!response.ok) {
+    throw new Error(payload?.error || `Document generation failed (${response.status}).`);
+  }
+
+  return {
+    summary: payload.summary,
+    artifact: {
+      id: `doc-${Date.now()}`,
+      type: 'document',
+      title: payload.title,
+      subtitle: payload.subtitle,
+      category: payload.category,
+      content: payload.content,
+      updatedAt: Date.now(),
+    },
+  };
+}
+
+export async function generateSlidesTool(params: {
+  prompt: string;
+  slideCount?: number;
+  theme?: SlideThemeId;
+  attachments?: Attachment[];
+  signal?: AbortSignal;
+}): Promise<{ summary: string; artifact: SlideDeckArtifact }> {
+  const response = await fetch('/api/tools/slides', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal: params.signal,
+    body: JSON.stringify({
+      prompt: params.prompt,
+      slideCount: params.slideCount,
+      theme: params.theme,
+      attachments: serializeAttachments(params.attachments),
+    }),
+  });
+
+  const payload = await response.json();
+  if (!response.ok) {
+    throw new Error(payload?.error || `Slide generation failed (${response.status}).`);
+  }
+
+  return {
+    summary: payload.summary,
+    artifact: {
+      id: `deck-${Date.now()}`,
+      type: 'slides',
+      title: payload.title,
+      subtitle: payload.subtitle,
+      theme: payload.theme,
+      slides: payload.slides,
+      updatedAt: Date.now(),
+    },
+  };
+}
+
+export async function generateVisualTool(params: {
+  prompt: string;
+  style?: string;
+  aspectRatio?: '1:1' | '16:9' | '4:3';
+  signal?: AbortSignal;
+}): Promise<{ summary: string; artifact: VisualArtifact }> {
+  const response = await fetch('/api/tools/visual', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal: params.signal,
+    body: JSON.stringify({
+      prompt: params.prompt,
+      style: params.style,
+      aspectRatio: params.aspectRatio,
+    }),
+  });
+
+  const payload = await response.json();
+  if (!response.ok) {
+    throw new Error(payload?.error || `Visual generation failed (${response.status}).`);
+  }
+
+  return {
+    summary: payload.summary,
+    artifact: {
+      id: `vis-${Date.now()}`,
+      type: 'visual',
+      title: payload.title,
+      prompt: params.prompt,
+      style: payload.style,
+      aspectRatio: payload.aspectRatio,
+      palette: payload.palette,
+      svgMarkup: payload.svgMarkup,
+      updatedAt: Date.now(),
+    },
+  };
+}
