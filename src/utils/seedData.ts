@@ -17,6 +17,282 @@ export function createSeedProjects(now: number = Date.now()): ProjectFolder[] {
   ];
 }
 
+export const LONG_SAMPLE_THREAD_ID = 'seed-long-architecture';
+
+export function createLongSampleThread(now: number = Date.now()): ChatThread {
+  const start = now - 35 * 60 * 1000;
+  const step = (mins: number) => start + mins * 60 * 1000;
+
+  return {
+    id: LONG_SAMPLE_THREAD_ID,
+    title: 'Companion App & Telemetry Architecture',
+    projectId: null,
+    createdAt: start,
+    updatedAt: now - 5 * 60 * 1000,
+    pinned: false,
+    messages: [
+      {
+        id: 'long-u1',
+        role: 'user',
+        toolMode: 'chat',
+        content:
+          "We're planning our Q4 web + companion app architecture for the Quiet Air Purifier. What's the cleanest way to structure real-time device telemetry without over-engineering?",
+        createdAt: step(0),
+      },
+      {
+        id: 'long-a1',
+        role: 'assistant',
+        toolMode: 'chat',
+        content: `For a connected home appliance launching at 10k–50k units, keep the ingestion path intentionally boring and observable:
+
+### Recommended 3-Layer Flow
+1. **Device → Managed MQTT Broker**: Devices publish a compact JSON payload every 60 seconds (or immediately on fan-speed changes) over TLS 1.3 with mutual device certificates.
+2. **Stateless Ingestion Worker**: Batches incoming telemetry every 5 seconds and writes two places:
+   - **Hot state store (Redis)** for instant "current PM2.5 / fan mode" app reads.
+   - **Time-series store (PostgreSQL partitioned tables)** for 30-day charts and filter-life calculations.
+3. **Client Push via SSE**: Stream live room-air updates to active companion app sessions with Server-Sent Events—simpler to load-balance and reconnect than raw WebSockets.
+
+> Start with a single region and queue backpressure before introducing Kafka or microservices.`,
+        createdAt: step(1),
+      },
+      {
+        id: 'long-u2',
+        role: 'user',
+        toolMode: 'chat',
+        content: 'How should we handle offline buffering when home Wi-Fi drops overnight?',
+        createdAt: step(4),
+      },
+      {
+        id: 'long-a2',
+        role: 'assistant',
+        toolMode: 'chat',
+        content: `Home routers reboot at 3:00 AM more often than teams expect. Treat intermittent connectivity as normal operation:
+
+- **Ring Buffer in Flash/SRAM**: Store the last **720 samples** (12 hours at 1-minute cadence) in a fixed-size circular buffer (~24 KB total).
+- **Monotonic Device Sequence + Timestamp**: Tag each reading with \`seq\` and UTC epoch (synced via NTP on boot). If NTP hasn't synced yet, store relative uptime seconds and let the server reconcile on reconnect.
+- **Jittered Reconnect & Chunked Flush**: When Wi-Fi returns, wait a random \`2–15s\` jitter (prevents thundering herds after ISP outages), then flush buffered points in batches of 50 with idempotent upserts keyed on \`(device_id, recorded_at)\`.
+- **UI Honesty**: Show a quiet *"Synced 4m ago"* caption rather than flashing red disconnect banners for brief drops.`,
+        createdAt: step(5),
+      },
+      {
+        id: 'long-u3',
+        role: 'user',
+        toolMode: 'chat',
+        content:
+          'Compare PostgreSQL time-series partitioning vs. a dedicated TSDB like Timescale or InfluxDB for 50,000 active purifiers.',
+        createdAt: step(8),
+      },
+      {
+        id: 'long-a3',
+        role: 'assistant',
+        toolMode: 'chat',
+        content: `At 50,000 devices reporting once per minute, you write ~833 rows/sec (~72M rows/day). That sits comfortably inside PostgreSQL when partitioned properly.
+
+| Dimension | Plain Postgres (Daily Partitions) | TimescaleDB (Postgres Extension) | Dedicated TSDB (Influx / ClickHouse) |
+| :--- | :--- | :--- | :--- |
+| **Operational Overhead** | Lowest — 1 database to back up | Low — standard SQL + auto-chunks | Medium–High — separate cluster & query language |
+| **Write Throughput** | Easily handles 5k–15k rows/sec | 50k+ rows/sec with compression | 200k+ rows/sec |
+| **Storage Compression** | ~85 bytes/row (~6 GB/day) | 85–92% columnar compression (~0.6 GB/day) | 90%+ columnar compression |
+| **30-Day Rollups** | Materialized hourly table via cron | Continuous aggregates built-in | Native downsampling |
+
+**Verdict**: Use **PostgreSQL + TimescaleDB** (or native Postgres with daily partitions + hourly rollup table). You keep relational joins with user accounts and warranties without running a second database engine.`,
+        createdAt: step(9),
+      },
+      {
+        id: 'long-u4',
+        role: 'user',
+        toolMode: 'chat',
+        content: 'Draft a concise API contract for the device check-in and filter-health endpoints.',
+        createdAt: step(12),
+      },
+      {
+        id: 'long-a4',
+        role: 'assistant',
+        toolMode: 'chat',
+        content: `Keep payloads flat, explicitly versioned, and strictly bounded:
+
+\`\`\`http
+POST /v1/devices/{deviceId}/telemetry
+Authorization: DeviceCert <thumbprint>
+Content-Type: application/json
+
+{
+  "fw": "1.4.2",
+  "samples": [
+    {
+      "ts": 1796241600,
+      "pm25": 6,
+      "vocIndex": 82,
+      "fanRpm": 480,
+      "noiseDb": 21,
+      "mode": "sleep"
+    }
+  ]
+}
+\`\`\`
+
+And for the companion app's filter health card:
+
+\`\`\`http
+GET /v1/devices/{deviceId}/filter-health
+Authorization: Bearer <user_jwt>
+
+200 OK
+{
+  "deviceId": "qa-88412",
+  "remainingPercent": 74,
+  "estimatedDaysLeft": 198,
+  "cumulativeParticlesMg": 1420,
+  "nfcReorderSku": "HEPA-H13-STD",
+  "lastSyncedAt": "2026-12-02T21:45:00Z"
+}
+\`\`\`
+
+Always cap \`samples\` to at most 100 items per request and reject payloads older than 14 days so corrupt clocks cannot poison partitions.`,
+        createdAt: step(13),
+      },
+      {
+        id: 'long-u5',
+        role: 'user',
+        toolMode: 'chat',
+        content: 'What rate-limiting and authentication pattern works best for low-power IoT devices?',
+        createdAt: step(16),
+      },
+      {
+        id: 'long-a5',
+        role: 'assistant',
+        toolMode: 'chat',
+        content: `Avoid long-lived shared API keys baked into firmware—one extracted flash dump compromises the entire fleet.
+
+### Practical Device Auth Pattern
+- **Per-Unit X.509 Certificate**: Provision a unique ECDSA P-256 keypair inside the secure element at factory test time. Authenticate via **mTLS** at the edge gateway.
+- **Short-Lived Session Tokens**: If using HTTPS instead of MQTT, exchange the mTLS handshake for a 24-hour signed JWT scoped strictly to \`device:{id}\`.
+- **Two-Tier Rate Limiting**:
+  1. **Per-Device Bucket**: Allow 2 requests/minute steady state, burst of 15 (covers Wi-Fi reconnect backlog flushes).
+  2. **Per-IP Safety Net**: Generous ceiling (e.g., 120 req/min) so apartments or offices sharing one NAT IP aren't accidentally throttled.
+- **Revocation List**: Maintain a fast Redis blocklist for stolen or RMA'd serial numbers checked at the gateway.`,
+        createdAt: step(17),
+      },
+      {
+        id: 'long-u6',
+        role: 'user',
+        toolMode: 'chat',
+        content:
+          'Our frontend dashboard feels sluggish when rendering 30 days of air-quality readings. How do we optimize it?',
+        createdAt: step(19),
+      },
+      {
+        id: 'long-a6',
+        role: 'assistant',
+        toolMode: 'chat',
+        content: `Thirty days of 1-minute data is **43,200 points**—shipping or SVG-rendering all of them on a 700px-wide chart guarantees main-thread jank.
+
+### Four High-Impact Fixes
+1. **Server-Side Bucket Resolution**: Match SQL aggregation to the selected range:
+   - \`24h\` → 5-minute buckets (~288 points)
+   - \`7d\` → 30-minute buckets (~336 points)
+   - \`30d\` → 2-hour buckets with min/avg/max envelope (~360 points)
+2. **LTTB Downsampling**: If raw spike visibility matters (e.g., cooking smoke peaks), run Largest-Triangle-Three-Buckets downsampling to ~350 visual points while preserving peaks.
+3. **Cache Immutable Past Buckets**: Completed hourly/daily buckets never change—set \`Cache-Control: private, max-age=3600\` and merge only today's live tail.
+4. **Decouple Hover Tooltip State**: Render the chart path in a memoized layer and update only a lightweight crosshair overlay on pointer move.`,
+        createdAt: step(20),
+      },
+      {
+        id: 'long-u7',
+        role: 'user',
+        toolMode: 'chat',
+        content: 'Give me a realistic database migration checklist before we roll out schema v2.',
+        createdAt: step(22),
+      },
+      {
+        id: 'long-a7',
+        role: 'assistant',
+        toolMode: 'chat',
+        content: `Use the **expand-and-contract** strategy so you never take downtime or break in-flight firmware:
+
+1. **Snapshot & Dry Run**: Clone production metadata + 7 days of anonymized telemetry into staging; measure exact lock duration and disk headroom (keep at least 35% free).
+2. **Lock & Statement Timeouts**: Wrap every DDL step with \`SET lock_timeout = '3s'\` and \`SET statement_timeout = '30s'\` so a busy partition never stalls live writes.
+3. **Concurrent Indexes Only**: Always run \`CREATE INDEX CONCURRENTLY\` outside a transaction block.
+4. **Backfill in Bounded Chunks**: Update historical rows in batches of 5,000 with a 100ms sleep between chunks while watching replication lag.
+5. **Dual-Read Before Dropping Columns**: Deploy application code reading the new column with fallback to the old one; wait 72 hours of clean metrics before dropping legacy columns.`,
+        createdAt: step(23),
+      },
+      {
+        id: 'long-u8',
+        role: 'user',
+        toolMode: 'chat',
+        content: "How should we structure alerting so on-call engineers don't suffer alert fatigue?",
+        createdAt: step(25),
+      },
+      {
+        id: 'long-a8',
+        role: 'assistant',
+        toolMode: 'chat',
+        content: `Page humans **only for user-visible symptoms**, and route infrastructure warnings to daily digests.
+
+### Alert Severity Tiers
+- **Page Immediately (P1)**:
+  - Telemetry ingest success rate drops below **99.0% for 5 consecutive minutes**
+  - Companion API p99 latency exceeds **1,500ms** or 5xx rate > 2% for 5 minutes
+  - Fleet-wide connected device count drops > 15% in 10 minutes (gateway or cert outage)
+- **Slack Warning — Business Hours (P2)**:
+  - Database disk utilization > 75%
+  - Dead-letter queue depth rising steadily over 30 minutes
+  - Firmware OTA rollout failure rate > 1.5% on canary cohort
+- **Dashboard Only (No Alert)**:
+  - Individual home Wi-Fi disconnects, CPU spikes under 2 minutes, or single-device malformed packets.
+
+Every P1 alert must link directly to a 1-page runbook with the exact rollback or traffic-shedding command.`,
+        createdAt: step(26),
+      },
+      {
+        id: 'long-u9',
+        role: 'user',
+        toolMode: 'chat',
+        content: 'Estimate monthly cloud infrastructure costs at 10k, 50k, and 200k connected units.',
+        createdAt: step(28),
+      },
+      {
+        id: 'long-a9',
+        role: 'assistant',
+        toolMode: 'chat',
+        content: `Assuming 1-minute telemetry (compressed to ~120 bytes/msg), 90-day retention, and ~15% daily active companion app usage:
+
+| Fleet Size | MQTT / Edge Ingress | Compute (API + Workers) | Managed Postgres + Redis | Observability & Backups | Estimated Total / Mo | Cost / Device / Mo |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **10,000 units** | $95 | $140 | $210 | $75 | **$520** | $0.052 |
+| **50,000 units** | $420 | $460 | $680 | $190 | **$1,750** | $0.035 |
+| **200,000 units** | $1,550 | $1,380 | $2,150 | $480 | **$5,560** | $0.028 |
+
+**Biggest cost lever**: Dropping idle sleep-mode reporting from every 60s to every 5 minutes (while keeping instant event pushes when PM2.5 changes by ≥ 3 µg/m³) trims ingress and storage bills by **~55%** with zero UX loss.`,
+        createdAt: step(29),
+      },
+      {
+        id: 'long-u10',
+        role: 'user',
+        toolMode: 'chat',
+        content: 'Summarize our top 5 launch-blocking architecture decisions into a final sign-off checklist.',
+        createdAt: step(30),
+      },
+      {
+        id: 'long-a10',
+        role: 'assistant',
+        toolMode: 'chat',
+        content: `Here is your **Q4 Launch Readiness Sign-Off Checklist**:
+
+1. **Adaptive Telemetry Cadence**: Lock firmware to 60s active / 5m sleep cadence with instant delta-push and a 12-hour ring buffer for Wi-Fi drops.
+2. **Per-Device mTLS Identity**: Confirm factory provisioning scripts generate unique P-256 certificates and verify certificate revocation in staging.
+3. **Partitioned Postgres + Hourly Rollups**: Automate partition creation/retention (90-day raw, 2-year hourly) and verify 30-day dashboard queries stay under 80ms.
+4. **Expand-and-Contract Migrations**: Enforce \`lock_timeout\` and concurrent index rules in CI before schema v2 ships.
+5. **Symptom-Based P1 Runbooks**: Test a simulated broker failover and verify only actionable P1 alerts page on-call.
+
+Once all five are signed off by firmware, backend, and SRE leads, you are clear for the November 4 early-access waitlist wave.`,
+        createdAt: step(31),
+      },
+    ],
+  };
+}
+
 export function createSeedThreads(now: number = Date.now()): ChatThread[] {
   const oneHourAgo = now - 1 * 60 * 60 * 1000;
   const twoHoursAgo = now - 2 * 60 * 60 * 1000;
@@ -24,6 +300,7 @@ export function createSeedThreads(now: number = Date.now()): ChatThread[] {
   const threeDaysAgo = now - 3 * 24 * 60 * 60 * 1000;
 
   return [
+    createLongSampleThread(now),
     {
       id: 'seed-ppt-launch',
       title: 'Q4 Product Launch Deck',

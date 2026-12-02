@@ -6,7 +6,6 @@ import {
   EyeOff,
   Folder,
   Image as ImageIcon,
-  PanelLeftOpen,
   Paperclip,
   Plus,
   Presentation,
@@ -21,6 +20,7 @@ import type {
   DocumentArtifact,
   ProjectColor,
   ProjectFolder,
+  SidebarMode,
   StudioArtifact,
   ToolMode,
   UserSettings,
@@ -29,8 +29,14 @@ import type {
 import {
   formatArtifactCommentsForChat,
   generateThreadTitle,
+  getNextSidebarMode,
 } from './utils/chatLogic';
-import { createSeedProjects, createSeedThreads } from './utils/seedData';
+import {
+  createLongSampleThread,
+  createSeedProjects,
+  createSeedThreads,
+  LONG_SAMPLE_THREAD_ID,
+} from './utils/seedData';
 import {
   generateDocumentTool,
   generateHtmlTool,
@@ -39,8 +45,10 @@ import {
   streamChatCompletion,
 } from './services/api';
 import { Sidebar } from './components/Sidebar';
+import { getSidebarToggleMeta, SidebarStateIcon } from './components/SidebarStateIcon';
 import { ChatComposer, filesToAttachments } from './components/ChatComposer';
 import { MessageList } from './components/MessageList';
+import { MessageDotNav } from './components/MessageDotNav';
 import { StudioPanel } from './components/StudioPanel';
 import { SettingsModal } from './components/SettingsModal';
 import { LumaMark } from './components/LumaMark';
@@ -49,6 +57,8 @@ const STORAGE_THREADS_KEY = 'luma_workspace_threads_v2';
 const STORAGE_PROJECTS_KEY = 'luma_workspace_projects_v1';
 const STORAGE_SETTINGS_KEY = 'luma_workspace_settings_v1';
 const STORAGE_STUDIO_WIDTH_KEY = 'luma_studio_width_v1';
+const STORAGE_SIDEBAR_MODE_KEY = 'luma_sidebar_mode_v1';
+const STORAGE_LONG_CHAT_SEEDED_KEY = 'luma_long_chat_seeded_v1';
 
 const DEFAULT_STUDIO_WIDTH = 52;
 const MIN_STUDIO_WIDTH = 34;
@@ -76,13 +86,38 @@ function loadInitialProjects(): ProjectFolder[] {
 function loadInitialThreads(): ChatThread[] {
   try {
     const raw = window.localStorage.getItem(STORAGE_THREADS_KEY);
-    if (!raw) return createSeedThreads();
+    if (!raw) {
+      window.localStorage.setItem(STORAGE_LONG_CHAT_SEEDED_KEY, '1');
+      return createSeedThreads();
+    }
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) return parsed;
+    if (Array.isArray(parsed)) {
+      const alreadySeeded = window.localStorage.getItem(STORAGE_LONG_CHAT_SEEDED_KEY) === '1';
+      const hasLongSample = parsed.some((t: ChatThread) => t.id === LONG_SAMPLE_THREAD_ID);
+      if (!alreadySeeded && !hasLongSample) {
+        window.localStorage.setItem(STORAGE_LONG_CHAT_SEEDED_KEY, '1');
+        return [createLongSampleThread(), ...parsed];
+      }
+      return parsed;
+    }
   } catch {
     // Ignore corrupt storage
   }
   return createSeedThreads();
+}
+
+function loadInitialSidebarMode(): SidebarMode {
+  try {
+    const saved = window.localStorage.getItem(STORAGE_SIDEBAR_MODE_KEY);
+    if (saved === 'expanded' || saved === 'mini' || saved === 'hidden') {
+      return saved;
+    }
+  } catch {
+    // Ignore storage error
+  }
+  if (typeof window === 'undefined') return 'expanded';
+  if (window.innerWidth >= 768) return 'expanded';
+  return 'mini';
 }
 
 function loadInitialSettings(): UserSettings {
@@ -150,14 +185,14 @@ export default function App() {
   const [projects, setProjects] = useState<ProjectFolder[]>(loadInitialProjects);
   const [threads, setThreads] = useState<ChatThread[]>(loadInitialThreads);
   const [settings, setSettings] = useState<UserSettings>(loadInitialSettings);
-  const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
+  const [activeThreadId, setActiveThreadId] = useState<string | null>(() =>
+    threads.some((t) => t.id === LONG_SAMPLE_THREAD_ID) ? LONG_SAMPLE_THREAD_ID : null
+  );
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [temporaryMessages, setTemporaryMessages] = useState<ChatMessage[]>([]);
   const [isTemporaryMode, setIsTemporaryMode] = useState(false);
 
-  const [sidebarOpen, setSidebarOpen] = useState(() =>
-    typeof window !== 'undefined' ? window.innerWidth >= 768 : true
-  );
+  const [sidebarMode, setSidebarMode] = useState<SidebarMode>(loadInitialSidebarMode);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   const [composerValue, setComposerValue] = useState('');
@@ -173,6 +208,7 @@ export default function App() {
   const [isBusy, setIsBusy] = useState(false);
   const [isRefiningStudio, setIsRefiningStudio] = useState(false);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
   const [isWindowDraggingFile, setIsWindowDraggingFile] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
@@ -183,6 +219,11 @@ export default function App() {
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
+  const prevThreadIdRef = useRef<string | null>(activeThreadId);
+  const prevMessageCountRef = useRef<number>(
+    threads.find((t) => t.id === activeThreadId)?.messages.length ?? 0
+  );
 
   const notify = useCallback((message: string) => {
     setToastMessage(message);
@@ -234,24 +275,18 @@ export default function App() {
     }
   }, [threads]);
 
-  // Auto-close sidebar drawer when viewport narrows to mobile
+  // Persist 3-state sidebar mode (never auto-close when opening a chat)
   useEffect(() => {
-    const mq = window.matchMedia('(max-width: 767px)');
-    const onChange = (e: MediaQueryListEvent) => {
-      if (e.matches) {
-        setSidebarOpen(false);
-      }
-    };
-    mq.addEventListener('change', onChange);
-    return () => mq.removeEventListener('change', onChange);
-  }, []);
-
-  // Auto-collapse sidebar to mini icon rail when Studio opens
-  useEffect(() => {
-    if (activeArtifactId) {
-      setSidebarOpen(false);
+    try {
+      window.localStorage.setItem(STORAGE_SIDEBAR_MODE_KEY, sidebarMode);
+    } catch {
+      // Ignore storage error
     }
-  }, [activeArtifactId]);
+  }, [sidebarMode]);
+
+  const cycleSidebarMode = useCallback(() => {
+    setSidebarMode((prev) => getNextSidebarMode(prev));
+  }, []);
 
   // Persist settings & studio width
   useEffect(() => {
@@ -332,10 +367,34 @@ export default function App() {
     }
   };
 
-  // Auto-scroll smoothly when messages update
+  // Scroll to top when opening an existing thread; scroll to bottom only when new messages arrive
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [currentMessages.length, isBusy]);
+    const threadSwitched = prevThreadIdRef.current !== activeThreadId;
+    const messageAdded = !threadSwitched && currentMessages.length > prevMessageCountRef.current;
+
+    if (threadSwitched) {
+      if (messagesScrollRef.current) {
+        messagesScrollRef.current.scrollTop = 0;
+      }
+      setShowScrollBottom(false);
+    } else if (messageAdded || isBusy) {
+      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+
+    prevThreadIdRef.current = activeThreadId;
+    prevMessageCountRef.current = currentMessages.length;
+  }, [activeThreadId, currentMessages.length, isBusy]);
+
+  const handleJumpToMessage = useCallback((messageId: string) => {
+    setHighlightedMessageId(messageId);
+    if (highlightTimerRef.current) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedMessageId(null);
+      highlightTimerRef.current = null;
+    }, 1400);
+  }, []);
 
   const handleMessagesScroll = () => {
     const el = messagesScrollRef.current;
@@ -358,7 +417,7 @@ export default function App() {
     window.setTimeout(() => composerInputRef.current?.focus(), 40);
   }, []);
 
-  // Global keyboard shortcuts: Cmd/Ctrl + K (New Chat), Cmd/Ctrl + B (Toggle Sidebar)
+  // Global keyboard shortcuts: Cmd/Ctrl + K (New Chat), Cmd/Ctrl + B (Cycle 3-State Sidebar)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -366,12 +425,12 @@ export default function App() {
         handleNewChat('chat', null);
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'b') {
         e.preventDefault();
-        setSidebarOpen((prev) => !prev);
+        cycleSidebarMode();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleNewChat]);
+  }, [cycleSidebarMode, handleNewChat]);
 
   const updateMessagesForSession = useCallback(
     (
@@ -820,10 +879,8 @@ export default function App() {
 
     const chosen = threads.find((t) => t.id === threadId);
     setActiveProjectId(chosen?.projectId ?? null);
-    const lastArt = chosen
-      ? [...chosen.messages].reverse().find((m) => Boolean(m.artifact))?.artifact
-      : undefined;
-    setActiveArtifactId(lastArt?.id ?? null);
+    // Keep Studio closed until the user clicks an artifact card, and never auto-close sidebar
+    setActiveArtifactId(null);
   };
 
   const handleDeleteThread = (threadId: string) => {
@@ -929,14 +986,11 @@ export default function App() {
         isResizingStudio ? 'select-none cursor-col-resize' : ''
       }`}
     >
-      {/* Left Collapsible Sidebar + Desktop Mini Icon Rail */}
+      {/* Left 3-State Sidebar: Expanded -> Mini Rail -> Hidden */}
       <Sidebar
-        open={sidebarOpen}
-        onCloseMobile={() => {
-          if (window.innerWidth < 768) setSidebarOpen(false);
-        }}
-        onCollapseDesktop={() => setSidebarOpen(false)}
-        onExpandDesktop={() => setSidebarOpen(true)}
+        mode={sidebarMode}
+        onCycleMode={cycleSidebarMode}
+        onSetMode={setSidebarMode}
         projects={projects}
         activeProjectId={activeProjectId}
         threads={threads}
@@ -984,16 +1038,16 @@ export default function App() {
         {/* Clean Minimalist Top Bar (model selector moved right onto the chatbox) */}
         <header className="no-print flex h-14 shrink-0 items-center justify-between gap-4 border-b border-neutral-200/70 px-3 sm:px-5 dark:border-neutral-800/80">
           <div className="flex min-w-0 items-center gap-2">
-            {/* Mobile-only sidebar trigger (desktop uses mini icon rail when collapsed) */}
-            {!sidebarOpen && (
+            {/* 3-State Sidebar Trigger when Sidebar is Hidden */}
+            {sidebarMode === 'hidden' && (
               <button
                 type="button"
-                onClick={() => setSidebarOpen(true)}
-                aria-label="Open sidebar"
-                title="Open sidebar"
-                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-neutral-600 transition-colors hover:bg-neutral-100 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 md:hidden dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white"
+                onClick={cycleSidebarMode}
+                aria-label={getSidebarToggleMeta('hidden').label}
+                title={getSidebarToggleMeta('hidden').title}
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-neutral-600 transition-colors hover:bg-neutral-100 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white"
               >
-                <PanelLeftOpen className="h-[18px] w-[18px]" />
+                <SidebarStateIcon mode="hidden" className="h-[18px] w-[18px]" />
               </button>
             )}
 
@@ -1169,21 +1223,31 @@ export default function App() {
             ) : (
               /* Active Conversation Viewport */
               <>
-                <div
-                  ref={messagesScrollRef}
-                  onScroll={handleMessagesScroll}
-                  className="flex-1 overflow-y-auto"
-                >
-                  <MessageList
+                <div className="relative flex min-h-0 flex-1">
+                  <div
+                    ref={messagesScrollRef}
+                    onScroll={handleMessagesScroll}
+                    className="flex-1 overflow-y-auto"
+                  >
+                    <MessageList
+                      messages={currentMessages}
+                      isStreaming={isBusy}
+                      activeArtifactId={activeArtifact?.id ?? null}
+                      highlightedMessageId={highlightedMessageId}
+                      onOpenArtifact={(art) => setActiveArtifactId(art.id)}
+                      onRegenerate={handleRegenerate}
+                      onEditUserMessage={handleEditUserMessage}
+                      onNotify={notify}
+                    />
+                    <div ref={messagesEndRef} />
+                  </div>
+
+                  {/* Vertical Dot Message Navigator for multi-turn conversations */}
+                  <MessageDotNav
                     messages={currentMessages}
-                    isStreaming={isBusy}
-                    activeArtifactId={activeArtifact?.id ?? null}
-                    onOpenArtifact={(art) => setActiveArtifactId(art.id)}
-                    onRegenerate={handleRegenerate}
-                    onEditUserMessage={handleEditUserMessage}
-                    onNotify={notify}
+                    scrollContainerRef={messagesScrollRef}
+                    onJumpToMessage={handleJumpToMessage}
                   />
-                  <div ref={messagesEndRef} />
                 </div>
 
                 {/* Floating Scroll-to-Bottom Button */}

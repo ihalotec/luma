@@ -8,6 +8,8 @@ export type SlideThemeId = 'editorial' | 'executive' | 'minimal' | 'warm';
 
 export type SlideLayout = 'title' | 'bullets' | 'two-column' | 'metrics' | 'quote' | 'closing';
 
+export type SidebarMode = 'expanded' | 'mini' | 'hidden';
+
 export type ProjectColor = 'teal' | 'amber' | 'slate' | 'rose' | 'indigo';
 
 export interface ProjectFolder {

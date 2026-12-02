@@ -12,8 +12,6 @@ import {
   Image as ImageIcon,
   MessageSquare,
   Moon,
-  PanelLeftClose,
-  PanelLeftOpen,
   Pencil,
   Pin,
   PinOff,
@@ -25,18 +23,18 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { ChatThread, ProjectColor, ProjectFolder, ToolMode } from '../types/chat';
+import type { ChatThread, ProjectColor, ProjectFolder, SidebarMode, ToolMode } from '../types/chat';
 import {
   filterThreads,
   groupThreadsByRecency,
   partitionThreadsByProject,
 } from '../utils/chatLogic';
+import { getSidebarToggleMeta, SidebarStateIcon } from './SidebarStateIcon';
 
 interface SidebarProps {
-  open: boolean;
-  onCloseMobile: () => void;
-  onCollapseDesktop: () => void;
-  onExpandDesktop: () => void;
+  mode: SidebarMode;
+  onCycleMode: () => void;
+  onSetMode: (mode: SidebarMode) => void;
   projects: ProjectFolder[];
   activeProjectId: string | null;
   threads: ChatThread[];
@@ -76,10 +74,9 @@ const PROJECT_COLOR_STYLES: Record<ProjectColor, { icon: string; swatch: string;
 const PROJECT_COLOR_KEYS: ProjectColor[] = ['teal', 'amber', 'indigo', 'rose', 'slate'];
 
 export function Sidebar({
-  open,
-  onCloseMobile,
-  onCollapseDesktop,
-  onExpandDesktop,
+  mode,
+  onCycleMode,
+  onSetMode,
   projects,
   activeProjectId,
   threads,
@@ -247,10 +244,7 @@ export function Sidebar({
           >
             <button
               type="button"
-              onClick={() => {
-                onSelectThread(thread.id);
-                onCloseMobile();
-              }}
+              onClick={() => onSelectThread(thread.id)}
               className={`min-w-0 flex-1 truncate py-1.5 text-left text-[13px] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 ${
                 nested ? 'pr-1 pl-2.5' : 'px-2.5'
               }`}
@@ -383,10 +377,7 @@ export function Sidebar({
       <div className="flex items-center justify-between px-3 pt-3 pb-2">
         <button
           type="button"
-          onClick={() => {
-            onNewChat('chat', null);
-            onCloseMobile();
-          }}
+          onClick={() => onNewChat('chat', null)}
           aria-label="Luma home — start new chat"
           className="inline-flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm font-semibold tracking-tight text-neutral-900 transition-colors hover:bg-neutral-200/60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-100 dark:hover:bg-neutral-800"
         >
@@ -401,15 +392,12 @@ export function Sidebar({
 
         <button
           type="button"
-          onClick={() => {
-            onCollapseDesktop();
-            onCloseMobile();
-          }}
-          aria-label="Collapse sidebar"
-          title="Collapse sidebar (⌘B)"
+          onClick={onCycleMode}
+          aria-label={getSidebarToggleMeta('expanded').label}
+          title={getSidebarToggleMeta('expanded').title}
           className="flex h-8 w-8 items-center justify-center rounded-lg text-neutral-500 transition-colors hover:bg-neutral-200/70 hover:text-neutral-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white"
         >
-          <PanelLeftClose className="h-[18px] w-[18px]" />
+          <SidebarStateIcon mode="expanded" className="h-[18px] w-[18px]" />
         </button>
       </div>
 
@@ -417,10 +405,7 @@ export function Sidebar({
       <div className="space-y-2 px-3 pb-3">
         <button
           type="button"
-          onClick={() => {
-            onNewChat('chat', null);
-            onCloseMobile();
-          }}
+          onClick={() => onNewChat('chat', null)}
           className="flex w-full items-center justify-between rounded-xl border border-neutral-200/90 bg-white px-3 py-2 text-sm font-medium text-neutral-900 shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition-all hover:border-neutral-300 hover:bg-neutral-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:border-neutral-800 dark:bg-[#212121] dark:text-neutral-100 dark:hover:border-neutral-700 dark:hover:bg-neutral-800/80"
         >
           <span className="inline-flex items-center gap-2">
@@ -474,10 +459,7 @@ export function Sidebar({
               <button
                 key={item.id}
                 type="button"
-                onClick={() => {
-                  onSelectTool(item.id);
-                  onCloseMobile();
-                }}
+                onClick={() => onSelectTool(item.id)}
                 aria-pressed={isSelected}
                 className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13px] transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 ${
                   isSelected
@@ -698,7 +680,6 @@ export function Sidebar({
                             onClick={() => {
                               setExpandedProjects((prev) => ({ ...prev, [project.id]: true }));
                               onNewChat('chat', project.id);
-                              onCloseMobile();
                             }}
                             aria-label={`New chat in ${project.name}`}
                             title={`New chat in ${project.name}`}
@@ -736,10 +717,7 @@ export function Sidebar({
                         {projectThreads.length === 0 ? (
                           <button
                             type="button"
-                            onClick={() => {
-                              onNewChat('chat', project.id);
-                              onCloseMobile();
-                            }}
+                            onClick={() => onNewChat('chat', project.id)}
                             className="w-full rounded-lg px-2.5 py-1.5 text-left text-xs text-neutral-400 transition-colors hover:bg-neutral-200/40 hover:text-neutral-700 dark:text-neutral-500 dark:hover:bg-neutral-800/40 dark:hover:text-neutral-300"
                           >
                             + Start first chat
@@ -823,10 +801,7 @@ export function Sidebar({
 
         <button
           type="button"
-          onClick={() => {
-            onOpenSettings();
-            onCloseMobile();
-          }}
+          onClick={onOpenSettings}
           aria-label="Open workspace settings"
           className="flex items-center gap-1.5 rounded-lg px-2.5 py-2 text-xs font-medium text-neutral-700 transition-colors hover:bg-neutral-200/70 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-300 dark:hover:bg-neutral-800 dark:hover:text-white"
         >
@@ -839,18 +814,18 @@ export function Sidebar({
 
   const miniRail = (
     <aside
-      aria-label="Collapsed workspace navigation"
-      className="hidden h-full w-[58px] shrink-0 flex-col items-center justify-between border-r border-neutral-200/80 bg-[#F9F9F9] py-3 text-neutral-600 md:flex dark:border-neutral-800 dark:bg-[#171717] dark:text-neutral-400"
+      aria-label="Mini workspace navigation"
+      className="flex h-full w-[56px] shrink-0 flex-col items-center justify-between border-r border-neutral-200/80 bg-[#F9F9F9] py-3 text-neutral-600 dark:border-neutral-800 dark:bg-[#171717] dark:text-neutral-400"
     >
       <div className="flex flex-col items-center gap-1.5">
         <button
           type="button"
-          onClick={onExpandDesktop}
-          aria-label="Expand sidebar"
-          title="Expand sidebar (⌘B)"
+          onClick={onCycleMode}
+          aria-label={getSidebarToggleMeta('mini').label}
+          title={getSidebarToggleMeta('mini').title}
           className="flex h-9 w-9 items-center justify-center rounded-xl text-neutral-600 transition-colors hover:bg-neutral-200/75 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-300 dark:hover:bg-neutral-800 dark:hover:text-white"
         >
-          <PanelLeftOpen className="h-[18px] w-[18px]" />
+          <SidebarStateIcon mode="mini" className="h-[18px] w-[18px]" />
         </button>
 
         <button
@@ -865,7 +840,7 @@ export function Sidebar({
 
         <button
           type="button"
-          onClick={onExpandDesktop}
+          onClick={() => onSetMode('expanded')}
           aria-label="Search chats"
           title="Search chats"
           className="flex h-9 w-9 items-center justify-center rounded-xl text-neutral-500 transition-colors hover:bg-neutral-200/75 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white"
@@ -875,7 +850,7 @@ export function Sidebar({
 
         <button
           type="button"
-          onClick={onExpandDesktop}
+          onClick={() => onSetMode('expanded')}
           aria-label="Browse project folders"
           title={`Projects (${projects.length})`}
           className="flex h-9 w-9 items-center justify-center rounded-xl text-neutral-500 transition-colors hover:bg-neutral-200/75 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white"
@@ -934,23 +909,25 @@ export function Sidebar({
     </aside>
   );
 
+  if (mode === 'hidden') return null;
+
+  if (mode === 'mini') return miniRail;
+
   return (
     <>
-      {/* Desktop sidebar: expanded full sidebar or compact mini icon rail */}
-      {open ? <div className="hidden h-full md:block">{sidebarContent}</div> : miniRail}
+      {/* Desktop docked full sidebar */}
+      <div className="hidden h-full md:block">{sidebarContent}</div>
 
-      {/* Mobile slide-over drawer */}
-      {open && (
-        <div className="fixed inset-0 z-40 flex md:hidden" role="presentation">
-          <button
-            type="button"
-            aria-label="Close navigation overlay"
-            onClick={onCloseMobile}
-            className="fixed inset-0 bg-black/40 backdrop-blur-[1px]"
-          />
-          <div className="relative z-10 h-full shadow-xl">{sidebarContent}</div>
-        </div>
-      )}
+      {/* Narrow viewport slide-over full sidebar (backdrop closes to hidden; clicking chats keeps it open) */}
+      <div className="fixed inset-0 z-40 flex md:hidden" role="presentation">
+        <button
+          type="button"
+          aria-label="Close navigation overlay"
+          onClick={() => onSetMode('hidden')}
+          className="fixed inset-0 bg-black/40 backdrop-blur-[1px]"
+        />
+        <div className="relative z-10 h-full shadow-xl">{sidebarContent}</div>
+      </div>
     </>
   );
 }

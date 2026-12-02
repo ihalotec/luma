@@ -1,8 +1,10 @@
 import type {
   ArtifactComment,
   Attachment,
+  ChatMessage,
   ChatThread,
   PromptTemplate,
+  SidebarMode,
   SlideDeckArtifact,
   SlideItem,
   StudioArtifact,
@@ -337,4 +339,47 @@ export function matchPromptTemplates(input: string): PromptTemplate[] {
       tpl.command.toLowerCase().startsWith(query) ||
       tpl.title.toLowerCase().includes(query.slice(1))
   );
+}
+
+/** Cycles the 3-state sidebar like ChatGPT: Full -> Mini Rail -> Hidden -> Full */
+export function getNextSidebarMode(current: SidebarMode): SidebarMode {
+  if (current === 'expanded') return 'mini';
+  if (current === 'mini') return 'hidden';
+  return 'expanded';
+}
+
+export interface UserTurnNavItem {
+  id: string;
+  turnNumber: number;
+  preview: string;
+  fullText: string;
+  createdAt: number;
+}
+
+/** Extracts user turns with clean concise preview labels for the vertical dot message navigator */
+export function extractUserTurns(messages: ChatMessage[]): UserTurnNavItem[] {
+  const turns: UserTurnNavItem[] = [];
+  let turnNumber = 0;
+
+  for (const msg of messages) {
+    if (msg.role !== 'user') continue;
+    turnNumber += 1;
+    const cleaned = msg.content.replace(/\s+/g, ' ').trim();
+    const fallback =
+      msg.attachments && msg.attachments.length > 0
+        ? `Attached ${msg.attachments[0].name}`
+        : `Message ${turnNumber}`;
+    const fullText = cleaned || fallback;
+    const preview = fullText.length > 96 ? `${fullText.slice(0, 93).trimEnd()}...` : fullText;
+
+    turns.push({
+      id: msg.id,
+      turnNumber,
+      preview,
+      fullText,
+      createdAt: msg.createdAt,
+    });
+  }
+
+  return turns;
 }

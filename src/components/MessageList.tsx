@@ -24,6 +24,7 @@ interface MessageListProps {
   messages: ChatMessage[];
   isStreaming: boolean;
   activeArtifactId: string | null;
+  highlightedMessageId?: string | null;
   onOpenArtifact: (artifact: StudioArtifact) => void;
   onRegenerate: (assistantMessageId: string) => void;
   onEditUserMessage: (messageId: string, nextContent: string) => void;
@@ -34,6 +35,7 @@ export function MessageList({
   messages,
   isStreaming,
   activeArtifactId,
+  highlightedMessageId = null,
   onOpenArtifact,
   onRegenerate,
   onEditUserMessage,
@@ -72,16 +74,22 @@ export function MessageList({
   };
 
   return (
-    <div className="mx-auto w-full max-w-[740px] space-y-7 px-4 pt-6 pb-10 sm:px-6">
+    <div className="mx-auto w-full max-w-[740px] space-y-7 pt-6 pr-10 pb-10 pl-4 sm:pr-12 sm:pl-6">
       {messages.map((msg, idx) => {
         const isLast = idx === messages.length - 1;
         const isCurrentlyStreaming = isStreaming && isLast && msg.role === 'assistant';
 
         if (msg.role === 'user') {
           const isEditing = editingId === msg.id;
+          const isHighlighted = highlightedMessageId === msg.id;
 
           return (
-            <div key={msg.id} className="group flex flex-col items-end">
+            <div
+              key={msg.id}
+              data-message-id={msg.id}
+              data-message-turn="user"
+              className="group flex scroll-mt-6 flex-col items-end"
+            >
               {isEditing ? (
                 <div className="w-full max-w-[85%] rounded-2xl border border-neutral-300 bg-white p-3 shadow-xs dark:border-neutral-600 dark:bg-[#2A2A2A]">
                   <label htmlFor={`edit-msg-${msg.id}`} className="sr-only">
@@ -154,7 +162,13 @@ export function MessageList({
                   )}
 
                   {msg.content && (
-                    <div className="max-w-[82%] rounded-[22px] bg-[#F4F4F4] px-4 py-2.5 text-[15px] leading-relaxed whitespace-pre-wrap text-neutral-900 dark:bg-[#2F2F2F] dark:text-[#ECECEC]">
+                    <div
+                      className={`max-w-[82%] rounded-[22px] bg-[#F4F4F4] px-4 py-2.5 text-[15px] leading-relaxed whitespace-pre-wrap text-neutral-900 transition-shadow duration-300 dark:bg-[#2F2F2F] dark:text-[#ECECEC] ${
+                        isHighlighted
+                          ? 'ring-2 ring-teal-700/60 ring-offset-2 ring-offset-white dark:ring-teal-400/60 dark:ring-offset-[#212121]'
+                          : ''
+                      }`}
+                    >
                       {msg.content}
                     </div>
                   )}

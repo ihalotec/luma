@@ -2,17 +2,20 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   computeDocumentStats,
+  extractUserTurns,
   filterThreads,
   formatArtifactCommentsForChat,
   formatFileSize,
   generateThreadTitle,
+  getNextSidebarMode,
   groupThreadsByRecency,
   matchPromptTemplates,
   partitionThreadsByProject,
   reorderSlides,
   validateFileForAttachment,
 } from './chatLogic';
-import type { ChatThread, HtmlArtifact, SlideItem } from '../types/chat';
+import { createLongSampleThread } from './seedData';
+import type { ChatMessage, ChatThread, HtmlArtifact, SlideItem } from '../types/chat';
 
 test('validateFileForAttachment accepts valid images and documents and rejects oversized or unsupported files', () => {
   const png = validateFileForAttachment({ name: 'photo.png', type: 'image/png', size: 1024 }, 0);
@@ -195,4 +198,36 @@ test('formatFileSize renders B, KB, and MB cleanly', () => {
   assert.equal(formatFileSize(500), '500 B');
   assert.equal(formatFileSize(2048), '2.0 KB');
   assert.equal(formatFileSize(1024 * 1024 * 2.5), '2.5 MB');
+});
+
+test('getNextSidebarMode cycles through all 3 ChatGPT-style states cleanly', () => {
+  assert.equal(getNextSidebarMode('expanded'), 'mini');
+  assert.equal(getNextSidebarMode('mini'), 'hidden');
+  assert.equal(getNextSidebarMode('hidden'), 'expanded');
+});
+
+test('extractUserTurns extracts numbered user messages with clean truncated previews', () => {
+  const longText = 'A'.repeat(120);
+  const messages: ChatMessage[] = [
+    { id: 'u1', role: 'user', content: 'First question about architecture', createdAt: 1 },
+    { id: 'a1', role: 'assistant', content: 'Assistant answer 1', createdAt: 2 },
+    { id: 'u2', role: 'user', content: longText, createdAt: 3 },
+    { id: 'a2', role: 'assistant', content: 'Assistant answer 2', createdAt: 4 },
+  ];
+
+  const turns = extractUserTurns(messages);
+  assert.equal(turns.length, 2);
+  assert.equal(turns[0].id, 'u1');
+  assert.equal(turns[0].turnNumber, 1);
+  assert.equal(turns[0].preview, 'First question about architecture');
+  assert.equal(turns[1].turnNumber, 2);
+  assert.ok(turns[1].preview.endsWith('...'));
+  assert.ok(turns[1].preview.length <= 96);
+});
+
+test('createLongSampleThread provides a rich multi-turn conversation for vertical dot navigation', () => {
+  const longThread = createLongSampleThread();
+  const turns = extractUserTurns(longThread.messages);
+  assert.ok(turns.length >= 10);
+  assert.equal(longThread.messages.length, turns.length * 2);
 });
