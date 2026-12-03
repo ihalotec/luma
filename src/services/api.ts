@@ -17,6 +17,7 @@ interface StreamChatParams {
   reasoningMode: ReasoningMode;
   responseTone: ResponseTone;
   customInstructions: string;
+  activeSkills?: Array<{ name: string; slug: string; instructions: string }>;
   useWebSearch?: boolean;
   signal?: AbortSignal;
   onDelta: (chunk: string) => void;
@@ -41,6 +42,7 @@ export async function streamChatCompletion({
   reasoningMode,
   responseTone,
   customInstructions,
+  activeSkills = [],
   useWebSearch = true,
   signal,
   onDelta,
@@ -62,6 +64,7 @@ export async function streamChatCompletion({
       reasoningMode,
       responseTone,
       customInstructions,
+      activeSkills,
       useWebSearch,
     }),
   });

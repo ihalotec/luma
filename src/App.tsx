@@ -1035,14 +1035,9 @@ export default function App() {
         activeProjectId={activeProjectId}
         threads={threads}
         activeThreadId={activeThreadId}
-        activeToolMode={toolMode}
         theme={settings.theme}
         onSelectThread={handleSelectThread}
         onNewChat={handleNewChat}
-        onSelectTool={(mode) => {
-          setToolMode(mode);
-          window.setTimeout(() => composerInputRef.current?.focus(), 40);
-        }}
         onTogglePin={(id) => {
           setThreads((prev) =>
             prev.map((t) => {

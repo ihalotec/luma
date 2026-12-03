@@ -1,4 +1,79 @@
-import type { ChatThread, ProjectFolder } from '../types/chat';
+import type { ChatThread, ProjectFolder, WorkspaceSkill } from '../types/chat';
+
+export function createDefaultSkills(now: number = Date.now()): WorkspaceSkill[] {
+  return [
+    {
+      id: 'skill-architecture',
+      name: 'Architecture & Diagrams',
+      slug: 'architecture-diagrams',
+      description: 'Structures system design answers with clickable multi-phase diagrams, trade-offs, and failure modes.',
+      category: 'engineering',
+      enabled: true,
+      builtIn: true,
+      updatedAt: now,
+      instructions: `When answering system design, migration, or infrastructure questions:
+1. Start with a direct architectural recommendation tailored to the user's scale.
+2. Include a clickable \`\`\`diagram\`\`\` JSON block showing phases, highlighted target nodes, and fallback/rollback paths.
+3. Explicitly call out failure modes, data-ownership boundaries, and operational trade-offs.`,
+    },
+    {
+      id: 'skill-benchmarks',
+      name: 'Data & Decision Matrix',
+      slug: 'data-benchmarks',
+      description: 'Adds benchmark bar charts, KPI stats cards, and interactive weighted decision matrices for comparisons.',
+      category: 'analysis',
+      enabled: false,
+      builtIn: true,
+      updatedAt: now,
+      instructions: `When comparing technologies, vendors, or performance benchmarks:
+1. Include a \`\`\`chart-bar\`\`\` or \`\`\`chart-multi\`\`\` JSON block for visual metric comparison.
+2. When choosing between 2+ options with competing trade-offs, include an interactive \`\`\`decision-matrix\`\`\` JSON block so the user can adjust weights live.
+3. Highlight the clearest quantitative takeaway and cite assumptions cleanly.`,
+    },
+    {
+      id: 'skill-wireframer',
+      name: 'UI/UX Wireframer',
+      slug: 'ui-wireframer',
+      description: 'Generates clickable interactive wireframes and concise component behavior specifications.',
+      category: 'design',
+      enabled: false,
+      builtIn: true,
+      updatedAt: now,
+      instructions: `When designing interfaces, screens, or product flows:
+1. Include a clickable \`\`\`wireframe\`\`\` JSON block with realistic regions (header, metric, chart, panel, cta) and detailed interaction specs on each region.
+2. Keep visual hierarchy calm, scannable, and mobile-aware.
+3. Specify empty, loading, and error states concisely.`,
+    },
+    {
+      id: 'skill-executive-writer',
+      name: 'Executive Writer',
+      slug: 'executive-writer',
+      description: 'Writes crisp BLUF memos, proposals, and status updates with clear owners and next steps.',
+      category: 'writing',
+      enabled: false,
+      builtIn: true,
+      updatedAt: now,
+      instructions: `Write with bottom-line-up-front (BLUF) clarity:
+1. Open with a 1–2 sentence executive takeaway.
+2. Use short scannable headings, concrete metrics, and tight bullet points.
+3. End with a clear Next Steps table listing Action, Owner, and Target Date. Avoid fluff or hedging.`,
+    },
+    {
+      id: 'skill-code-reviewer',
+      name: 'Security & Code Reviewer',
+      slug: 'code-reviewer',
+      description: 'Reviews code for edge cases, security boundaries, performance traps, and clean diffs.',
+      category: 'engineering',
+      enabled: false,
+      builtIn: true,
+      updatedAt: now,
+      instructions: `When reviewing code or PRs:
+1. Prioritize findings by severity: Critical (security/data loss), High (bugs/races), and Polish (clarity).
+2. Check input validation, auth boundaries, error handling, and resource cleanup.
+3. Provide concise, drop-in corrected code blocks rather than abstract advice.`,
+    },
+  ];
+}
 
 export function createSeedProjects(now: number = Date.now()): ProjectFolder[] {
   return [

@@ -172,3 +172,17 @@ export interface PromptTemplate {
   toolMode: ToolMode;
   prompt: string;
 }
+
+export type SkillCategory = 'engineering' | 'design' | 'analysis' | 'writing' | 'custom';
+
+export interface WorkspaceSkill {
+  id: string;
+  name: string;
+  slug: string;
+  description: string;
+  category: SkillCategory;
+  instructions: string;
+  enabled: boolean;
+  builtIn?: boolean;
+  updatedAt: number;
+}

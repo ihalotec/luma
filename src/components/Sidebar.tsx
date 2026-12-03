@@ -3,20 +3,15 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
-  Code2,
-  FileText,
   Folder,
   FolderInput,
   FolderOpen,
   FolderPlus,
-  Image as ImageIcon,
-  MessageSquare,
   Moon,
   Pencil,
   Pin,
   PinOff,
   Plus,
-  Presentation,
   Search,
   Settings,
   Sun,
@@ -39,11 +34,9 @@ interface SidebarProps {
   activeProjectId: string | null;
   threads: ChatThread[];
   activeThreadId: string | null;
-  activeToolMode: ToolMode;
   theme: 'light' | 'dark';
   onSelectThread: (threadId: string) => void;
   onNewChat: (toolMode?: ToolMode, projectId?: string | null) => void;
-  onSelectTool: (toolMode: ToolMode) => void;
   onTogglePin: (threadId: string) => void;
   onRenameThread: (threadId: string, nextTitle: string) => void;
   onDeleteThread: (threadId: string) => void;
@@ -54,14 +47,6 @@ interface SidebarProps {
   onToggleTheme: () => void;
   onOpenSettings: () => void;
 }
-
-const TOOL_ITEMS: Array<{ id: ToolMode; label: string; icon: typeof MessageSquare }> = [
-  { id: 'chat', label: 'Chat', icon: MessageSquare },
-  { id: 'visual', label: 'Create Image', icon: ImageIcon },
-  { id: 'slides', label: 'Design PPT', icon: Presentation },
-  { id: 'html', label: 'Build HTML', icon: Code2 },
-  { id: 'doc', label: 'Write Doc', icon: FileText },
-];
 
 const PROJECT_COLOR_STYLES: Record<ProjectColor, { icon: string; swatch: string; label: string }> = {
   teal: { icon: 'text-teal-700 dark:text-teal-400', swatch: 'bg-teal-600', label: 'Teal' },
@@ -81,11 +66,9 @@ export function Sidebar({
   activeProjectId,
   threads,
   activeThreadId,
-  activeToolMode,
   theme,
   onSelectThread,
   onNewChat,
-  onSelectTool,
   onTogglePin,
   onRenameThread,
   onDeleteThread,
@@ -445,39 +428,6 @@ export function Sidebar({
           )}
         </div>
       </div>
-
-      {/* Essential Tools */}
-      <nav aria-label="General tools" className="border-b border-neutral-200/70 px-3 pb-2.5 dark:border-neutral-800/80">
-        <p className="px-2 pb-1 text-[11px] font-medium text-neutral-500 dark:text-neutral-400">
-          Tools
-        </p>
-        <div className="space-y-0.5">
-          {TOOL_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const isSelected = activeToolMode === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => onSelectTool(item.id)}
-                aria-pressed={isSelected}
-                className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13px] transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 ${
-                  isSelected
-                    ? 'bg-neutral-200/85 font-medium text-neutral-950 dark:bg-neutral-800 dark:text-white'
-                    : 'text-neutral-700 hover:bg-neutral-200/50 hover:text-neutral-900 dark:text-neutral-300 dark:hover:bg-neutral-800/60 dark:hover:text-white'
-                }`}
-              >
-                <Icon
-                  className={`h-4 w-4 shrink-0 ${
-                    isSelected ? 'text-teal-700 dark:text-teal-400' : 'text-neutral-500 dark:text-neutral-400'
-                  }`}
-                />
-                <span className="truncate">{item.label}</span>
-              </button>
-            );
-          })}
-        </div>
-      </nav>
 
       {/* Scrollable Projects + Conversation History */}
       <div className="flex-1 overflow-y-auto px-3 py-3 space-y-5">
@@ -857,32 +807,6 @@ export function Sidebar({
         >
           <Folder className="h-[17px] w-[17px]" />
         </button>
-
-        <div className="my-1.5 h-px w-6 bg-neutral-200 dark:bg-neutral-800" aria-hidden="true" />
-
-        <nav aria-label="Collapsed tools" className="flex flex-col items-center gap-1">
-          {TOOL_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const isSelected = activeToolMode === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => onSelectTool(item.id)}
-                aria-label={item.label}
-                aria-pressed={isSelected}
-                title={item.label}
-                className={`flex h-9 w-9 items-center justify-center rounded-xl transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 ${
-                  isSelected
-                    ? 'bg-neutral-200/90 text-teal-700 dark:bg-neutral-800 dark:text-teal-400'
-                    : 'text-neutral-500 hover:bg-neutral-200/60 hover:text-neutral-950 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white'
-                }`}
-              >
-                <Icon className="h-[17px] w-[17px]" />
-              </button>
-            );
-          })}
-        </nav>
       </div>
 
       <div className="flex flex-col items-center gap-1">

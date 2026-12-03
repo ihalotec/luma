@@ -10,6 +10,7 @@ import {
   Mic,
   MicOff,
   Paperclip,
+  Plus,
   Presentation,
   Slash,
   Square,
@@ -98,31 +99,14 @@ const MODE_OPTIONS: Array<{
   },
 ];
 
-const MODEL_OPTIONS: Array<{
-  id: ReasoningMode;
-  shortLabel: string;
-  title: string;
-  desc: string;
-}> = [
-  {
-    id: 'instant',
-    shortLabel: 'Instant',
-    title: 'Luma Instant',
-    desc: 'Fastest everyday replies for quick tasks',
-  },
-  {
-    id: 'fast',
-    shortLabel: 'Auto',
-    title: 'Luma Auto',
-    desc: 'Balanced speed and intelligence (default)',
-  },
-  {
-    id: 'deep',
-    shortLabel: 'Thinking',
-    title: 'Luma Thinking',
-    desc: 'Deeper reasoning for complex analysis & planning',
-  },
-];
+const ACTIVE_MODEL = {
+  id: 'luna',
+  shortLabel: 'luna',
+  title: 'luna',
+  desc: 'Active model for all chats & studio artifacts',
+};
+
+const PLUS_TOOL_OPTIONS = MODE_OPTIONS.filter((m) => m.id !== 'chat');
 
 interface SpeechRecognitionLike {
   lang: string;
@@ -221,12 +205,14 @@ export function ChatComposer({
   const fileInputRef = fileInputRefExternal ?? internalFileRef;
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
+  const plusMenuRef = useRef<HTMLDivElement | null>(null);
 
   const [isDragging, setIsDragging] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [isListening, setIsListening] = useState(false);
   const [showTemplatesMenu, setShowTemplatesMenu] = useState(false);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [activeTemplateIdx, setActiveTemplateIdx] = useState(0);
 
   const slashMatches = useMemo(() => matchPromptTemplates(value), [value]);
@@ -237,16 +223,22 @@ export function ChatComposer({
     setActiveTemplateIdx(0);
   }, [value, showTemplatesMenu]);
 
-  // Close model menu on outside click or Escape
+  // Close model or plus menu on outside click or Escape
   useEffect(() => {
-    if (!modelMenuOpen) return;
+    if (!modelMenuOpen && !plusMenuOpen) return;
     const onPointerDown = (e: MouseEvent) => {
-      if (modelMenuRef.current && !modelMenuRef.current.contains(e.target as Node)) {
+      if (modelMenuOpen && modelMenuRef.current && !modelMenuRef.current.contains(e.target as Node)) {
         setModelMenuOpen(false);
+      }
+      if (plusMenuOpen && plusMenuRef.current && !plusMenuRef.current.contains(e.target as Node)) {
+        setPlusMenuOpen(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setModelMenuOpen(false);
+      if (e.key === 'Escape') {
+        setModelMenuOpen(false);
+        setPlusMenuOpen(false);
+      }
     };
     window.addEventListener('mousedown', onPointerDown);
     window.addEventListener('keydown', onKeyDown);
@@ -254,7 +246,7 @@ export function ChatComposer({
       window.removeEventListener('mousedown', onPointerDown);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [modelMenuOpen]);
+  }, [modelMenuOpen, plusMenuOpen]);
 
   // Auto-resize textarea cleanly up to 200px
   useEffect(() => {
@@ -265,7 +257,8 @@ export function ChatComposer({
   }, [value, textareaRef]);
 
   const activeModeConfig = MODE_OPTIONS.find((m) => m.id === toolMode) ?? MODE_OPTIONS[0];
-  const activeModelConfig = MODEL_OPTIONS.find((m) => m.id === reasoningMode) ?? MODEL_OPTIONS[1];
+  void reasoningMode;
+  void onReasoningModeChange;
 
   const processFiles = useCallback(
     async (fileList: FileList | File[]) => {
@@ -535,9 +528,9 @@ export function ChatComposer({
           />
         </div>
 
-        {/* Bottom Minimalist Control Bar (strict single-row, chatbox model picker + right-pinned send) */}
+        {/* Bottom Minimalist Control Bar (ChatGPT-style + tools menu on left, luna + mic + send on right) */}
         <div className="flex items-center justify-between gap-2 px-3 pt-1 pb-2.5">
-          <div className="flex min-w-0 items-center gap-1 overflow-x-auto">
+          <div className="flex min-w-0 items-center gap-1.5">
             <input
               ref={fileInputRef}
               type="file"
@@ -551,62 +544,127 @@ export function ChatComposer({
                 }
               }}
             />
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              aria-label="Attach photo or document"
-              title="Attach photo or document (or paste screenshot)"
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-neutral-500 transition-colors hover:bg-neutral-100 hover:text-neutral-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-300 dark:hover:bg-neutral-700 dark:hover:text-white"
-            >
-              <Paperclip className="h-[17px] w-[17px]" />
-            </button>
 
-            <button
-              type="button"
-              onClick={() => setShowTemplatesMenu((prev) => !prev)}
-              aria-label="Browse prompt templates"
-              aria-expanded={showTemplatesMenu}
-              title="Quick templates (/)"
-              className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 ${
-                showTemplatesMenu
-                  ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-900'
-                  : 'text-neutral-500 hover:bg-neutral-100 hover:text-neutral-900 dark:text-neutral-300 dark:hover:bg-neutral-700 dark:hover:text-white'
-              }`}
-            >
-              <Slash className="h-4 w-4" />
-            </button>
+            {/* ChatGPT-style + Button & Tools Popover */}
+            <div ref={plusMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setPlusMenuOpen((prev) => !prev)}
+                aria-haspopup="menu"
+                aria-expanded={plusMenuOpen}
+                aria-label="Add files and tools"
+                title="Add files & tools"
+                className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 ${
+                  plusMenuOpen
+                    ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-950'
+                    : 'text-neutral-600 hover:bg-neutral-100 hover:text-neutral-950 dark:text-neutral-300 dark:hover:bg-neutral-700 dark:hover:text-white'
+                }`}
+              >
+                <Plus className="h-[18px] w-[18px]" />
+              </button>
 
-            <div className="mx-0.5 h-4 w-px shrink-0 bg-neutral-200 dark:bg-neutral-600" aria-hidden="true" />
-
-            {/* Compact Artifact & Chat Tool Selector */}
-            <div role="group" aria-label="Tool mode" className="flex shrink-0 items-center gap-0.5">
-              {MODE_OPTIONS.map((mode) => {
-                const Icon = mode.icon;
-                const active = toolMode === mode.id;
-                return (
+              {plusMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="Attachments and creation tools"
+                  className={`absolute left-0 z-40 w-56 overflow-hidden rounded-2xl border border-neutral-200/90 bg-white p-1.5 shadow-xl dark:border-neutral-700 dark:bg-[#2A2A2A] ${
+                    centered ? 'top-full mt-2' : 'bottom-full mb-2'
+                  }`}
+                >
                   <button
-                    key={mode.id}
                     type="button"
-                    onClick={() => onToolModeChange(mode.id)}
-                    aria-pressed={active}
-                    aria-label={mode.label}
-                    title={mode.label}
-                    className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 ${
-                      active
-                        ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-950'
-                        : 'text-neutral-600 hover:bg-neutral-100 hover:text-neutral-950 dark:text-neutral-300 dark:hover:bg-neutral-700 dark:hover:text-white'
-                    }`}
+                    role="menuitem"
+                    onClick={() => {
+                      setPlusMenuOpen(false);
+                      fileInputRef.current?.click();
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs font-medium text-neutral-800 transition-colors hover:bg-neutral-100 dark:text-neutral-100 dark:hover:bg-neutral-700/70"
                   >
-                    <Icon className="h-3.5 w-3.5 shrink-0" />
-                    <span className="hidden sm:inline">{mode.shortLabel}</span>
+                    <Paperclip className="h-4 w-4 shrink-0 text-neutral-500 dark:text-neutral-400" />
+                    <span>Add photos &amp; files</span>
                   </button>
-                );
-              })}
+
+                  <div className="my-1.5 h-px bg-neutral-100 dark:bg-neutral-700" />
+
+                  <p className="px-2.5 pt-0.5 pb-1 text-[11px] font-medium text-neutral-400">
+                    Tools
+                  </p>
+                  {PLUS_TOOL_OPTIONS.map((mode) => {
+                    const Icon = mode.icon;
+                    const active = toolMode === mode.id;
+                    return (
+                      <button
+                        key={mode.id}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={active}
+                        onClick={() => {
+                          onToolModeChange(active ? 'chat' : mode.id);
+                          setPlusMenuOpen(false);
+                          textareaRef.current?.focus();
+                        }}
+                        className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-xs font-medium text-neutral-800 transition-colors hover:bg-neutral-100 dark:text-neutral-100 dark:hover:bg-neutral-700/70"
+                      >
+                        <span className="flex items-center gap-2.5">
+                          <Icon
+                            className={`h-4 w-4 shrink-0 ${
+                              active
+                                ? 'text-teal-700 dark:text-teal-400'
+                                : 'text-neutral-500 dark:text-neutral-400'
+                            }`}
+                          />
+                          <span>{mode.label}</span>
+                        </span>
+                        {active && (
+                          <Check className="h-3.5 w-3.5 shrink-0 text-teal-700 dark:text-teal-400" />
+                        )}
+                      </button>
+                    );
+                  })}
+
+                  <div className="my-1.5 h-px bg-neutral-100 dark:bg-neutral-700" />
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setPlusMenuOpen(false);
+                      setShowTemplatesMenu(true);
+                    }}
+                    className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-xs font-medium text-neutral-700 transition-colors hover:bg-neutral-100 dark:text-neutral-200 dark:hover:bg-neutral-700/70"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Slash className="h-4 w-4 shrink-0 text-neutral-500 dark:text-neutral-400" />
+                      <span>Quick templates</span>
+                    </span>
+                    <kbd className="rounded bg-neutral-100 px-1.5 py-0.5 font-mono text-[10px] text-neutral-500 dark:bg-neutral-800 dark:text-neutral-400">
+                      /
+                    </kbd>
+                  </button>
+                </div>
+              )}
             </div>
+
+            {/* Active Tool Indicator (only shown when a creation tool is selected, dismissible back to Chat) */}
+            {toolMode !== 'chat' && (
+              <div className="inline-flex shrink-0 items-center gap-1 rounded-full bg-teal-50/90 py-1 pr-1.5 pl-2.5 text-xs font-medium text-teal-800 ring-1 ring-teal-700/20 dark:bg-teal-950/50 dark:text-teal-300 dark:ring-teal-400/25">
+                <activeModeConfig.icon className="h-3.5 w-3.5 shrink-0" />
+                <span className="whitespace-nowrap">{activeModeConfig.label}</span>
+                <button
+                  type="button"
+                  onClick={() => onToolModeChange('chat')}
+                  aria-label={`Exit ${activeModeConfig.label} mode`}
+                  title="Switch back to Chat"
+                  className="ml-0.5 rounded-full p-0.5 transition-colors hover:bg-teal-700/15 dark:hover:bg-teal-400/20"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+            )}
 
             {/* Contextual inline option for PPT or Image */}
             {toolMode === 'slides' && (
-              <label className="ml-0.5 inline-flex shrink-0 items-center text-xs text-neutral-500 dark:text-neutral-400">
+              <label className="inline-flex shrink-0 items-center text-xs text-neutral-500 dark:text-neutral-400">
                 <span className="sr-only">Slide count</span>
                 <select
                   value={slideCount}
@@ -622,7 +680,7 @@ export function ChatComposer({
             )}
 
             {toolMode === 'visual' && (
-              <label className="ml-0.5 inline-flex shrink-0 items-center text-xs text-neutral-500 dark:text-neutral-400">
+              <label className="inline-flex shrink-0 items-center text-xs text-neutral-500 dark:text-neutral-400">
                 <span className="sr-only">Image aspect ratio</span>
                 <select
                   value={visualAspectRatio}
@@ -646,11 +704,11 @@ export function ChatComposer({
                 onClick={() => setModelMenuOpen((prev) => !prev)}
                 aria-haspopup="menu"
                 aria-expanded={modelMenuOpen}
-                aria-label={`Choose model, currently ${activeModelConfig.title}`}
-                title="Choose model & writing style"
+                aria-label={`Model ${ACTIVE_MODEL.title} and writing style`}
+                title="Model & writing style"
                 className="inline-flex h-8 items-center gap-1 rounded-full px-2.5 text-xs font-medium whitespace-nowrap text-neutral-600 transition-colors hover:bg-neutral-100 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-300 dark:hover:bg-neutral-700 dark:hover:text-white"
               >
-                <span>{activeModelConfig.shortLabel}</span>
+                <span>{ACTIVE_MODEL.shortLabel}</span>
                 <ChevronDown className="h-3.5 w-3.5 text-neutral-400" />
               </button>
 
@@ -665,34 +723,21 @@ export function ChatComposer({
                   <p className="px-2.5 pt-1.5 pb-1 text-[11px] font-medium text-neutral-400">
                     Model
                   </p>
-                  {MODEL_OPTIONS.map((opt) => {
-                    const active = reasoningMode === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        role="menuitemradio"
-                        aria-checked={active}
-                        onClick={() => {
-                          onReasoningModeChange(opt.id);
-                          setModelMenuOpen(false);
-                        }}
-                        className="flex w-full items-start justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-neutral-100 dark:hover:bg-neutral-700/70"
-                      >
-                        <div>
-                          <p className="text-xs font-medium text-neutral-900 dark:text-neutral-100">
-                            {opt.title}
-                          </p>
-                          <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
-                            {opt.desc}
-                          </p>
-                        </div>
-                        {active && (
-                          <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-teal-700 dark:text-teal-400" />
-                        )}
-                      </button>
-                    );
-                  })}
+                  <div
+                    role="menuitemradio"
+                    aria-checked="true"
+                    className="flex w-full items-start justify-between gap-2 rounded-xl bg-neutral-50 px-2.5 py-2 text-left dark:bg-neutral-800/70"
+                  >
+                    <div>
+                      <p className="font-mono text-xs font-medium text-neutral-900 dark:text-neutral-100">
+                        {ACTIVE_MODEL.title}
+                      </p>
+                      <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                        {ACTIVE_MODEL.desc}
+                      </p>
+                    </div>
+                    <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-teal-700 dark:text-teal-400" />
+                  </div>
 
                   <div className="my-1.5 h-px bg-neutral-100 dark:bg-neutral-700" />
 

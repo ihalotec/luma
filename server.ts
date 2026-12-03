@@ -2,7 +2,6 @@ import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { sanitizeSvgMarkup } from './src/utils/svgSanitizer';
 
 dotenv.config();
@@ -11,20 +10,71 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
-const DEFAULT_MODEL = 'gemini-4-hydrogen';
-const INSTANT_MODEL = 'gemini-3.1-flash-lite';
+const DEFAULT_LLM_BASE_URL = 'https://dashboard.ccs.halotec.my.id/v1';
+const LOCKED_MODEL = 'luna';
 
-function resolveChatModelConfig(reasoningMode?: string): {
-  model: string;
-  thinkingLevel: ThinkingLevel;
-} {
-  if (reasoningMode === 'instant') {
-    return { model: INSTANT_MODEL, thinkingLevel: ThinkingLevel.MINIMAL };
+const ALLOWED_MIME_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'application/pdf',
+  'text/plain',
+  'text/markdown',
+  'text/csv',
+  'application/json',
+]);
+
+function isPrivateOrLoopbackHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  if (
+    lower === 'localhost' ||
+    lower === '127.0.0.1' ||
+    lower === '::1' ||
+    lower === '0.0.0.0' ||
+    lower === '169.254.169.254' ||
+    lower.endsWith('.local') ||
+    lower.endsWith('.internal')
+  ) {
+    return true;
   }
-  if (reasoningMode === 'deep') {
-    return { model: DEFAULT_MODEL, thinkingLevel: ThinkingLevel.HIGH };
+  if (/^10\./.test(lower) || /^192\.168\./.test(lower) || /^169\.254\./.test(lower)) {
+    return true;
   }
-  return { model: DEFAULT_MODEL, thinkingLevel: ThinkingLevel.LOW };
+  const match172 = /^172\.(\d+)\./.exec(lower);
+  if (match172) {
+    const octet = Number(match172[1]);
+    if (octet >= 16 && octet <= 31) return true;
+  }
+  return false;
+}
+
+function getLlmBaseUrl(): string {
+  const raw = (process.env.LLM_BASE_URL || DEFAULT_LLM_BASE_URL).trim();
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return DEFAULT_LLM_BASE_URL;
+    }
+    if (isPrivateOrLoopbackHost(parsed.hostname)) {
+      return DEFAULT_LLM_BASE_URL;
+    }
+    return parsed.toString().replace(/\/+$/, '');
+  } catch {
+    return DEFAULT_LLM_BASE_URL;
+  }
+}
+
+function getLlmApiKey(): string {
+  const apiKey = (process.env.LLM_API_KEY || process.env.OPENAI_API_KEY || '').trim();
+  if (!apiKey) {
+    const err = new Error(
+      'LLM_API_KEY is not configured. Add your API key as LLM_API_KEY in Settings > Secrets to enable live responses from luna.'
+    ) as Error & { statusCode?: number };
+    err.statusCode = 503;
+    throw err;
+  }
+  return apiKey;
 }
 
 function sanitizeGeneratedHtml(rawHtml: string): string {
@@ -42,38 +92,6 @@ function sanitizeGeneratedHtml(rawHtml: string): string {
   return stripped;
 }
 
-const ALLOWED_MIME_TYPES = new Set([
-  'image/png',
-  'image/jpeg',
-  'image/webp',
-  'image/gif',
-  'application/pdf',
-  'text/plain',
-  'text/markdown',
-  'text/csv',
-  'application/json',
-]);
-
-function getAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
-    const err = new Error(
-      'GEMINI_API_KEY is not configured. Add your API key in Settings > Secrets to enable live AI responses.'
-    ) as Error & { statusCode?: number };
-    err.statusCode = 503;
-    throw err;
-  }
-
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
-}
-
 function formatApiError(err: unknown): { status: number; message: string } {
   const status =
     typeof err === 'object' && err !== null && 'statusCode' in err
@@ -84,13 +102,13 @@ function formatApiError(err: unknown): { status: number; message: string } {
 
   const rawMsg = err instanceof Error ? err.message : 'Unexpected server error.';
 
-  if (status === 403 || rawMsg.includes('PERMISSION_DENIED') || rawMsg.includes('API_KEY_INVALID')) {
+  if (status === 401 || status === 403) {
     return {
-      status: 403,
-      message: 'API key was rejected. Please verify your key in Settings > Secrets.',
+      status,
+      message: 'API key was rejected by the upstream endpoint. Verify LLM_API_KEY in Settings > Secrets.',
     };
   }
-  if (status === 429 || rawMsg.includes('RESOURCE_EXHAUSTED')) {
+  if (status === 429) {
     return {
       status: 429,
       message: 'Rate limit reached. Please wait a moment and try again.',
@@ -115,10 +133,18 @@ interface IncomingMessage {
   attachments?: IncomingAttachment[];
 }
 
-function buildPartsFromMessage(
-  msg: IncomingMessage
-): Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> {
-  const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+type OpenAiContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string } };
+
+interface OpenAiMessage {
+  role: 'system' | 'user' | 'assistant';
+  content: string | OpenAiContentPart[];
+}
+
+function buildOpenAiContent(msg: IncomingMessage): string | OpenAiContentPart[] {
+  const parts: OpenAiContentPart[] = [];
+  let hasImage = false;
 
   if (Array.isArray(msg.attachments)) {
     for (const att of msg.attachments.slice(0, 4)) {
@@ -128,15 +154,22 @@ function buildPartsFromMessage(
       if (att.textContent && typeof att.textContent === 'string') {
         const safeText = att.textContent.slice(0, 40000);
         parts.push({
+          type: 'text',
           text: `[Attached file: ${String(att.name || 'document').slice(0, 120)}]\n${safeText}`,
         });
       } else if (att.base64Data && typeof att.base64Data === 'string') {
-        if (att.base64Data.length <= 14_000_000) {
+        if (mime.startsWith('image/') && att.base64Data.length <= 14_000_000) {
+          hasImage = true;
           parts.push({
-            inlineData: {
-              mimeType: mime,
-              data: att.base64Data,
+            type: 'image_url',
+            image_url: {
+              url: `data:${mime};base64,${att.base64Data}`,
             },
+          });
+        } else if (mime === 'application/pdf') {
+          parts.push({
+            type: 'text',
+            text: `[Attached PDF: ${String(att.name || 'document.pdf').slice(0, 120)}]`,
           });
         }
       }
@@ -145,15 +178,35 @@ function buildPartsFromMessage(
 
   const trimmedText = typeof msg.content === 'string' ? msg.content.trim().slice(0, 32000) : '';
   if (trimmedText) {
-    parts.push({ text: trimmedText });
+    parts.push({ type: 'text', text: trimmedText });
   } else if (parts.length > 0) {
-    parts.push({ text: 'Please analyze the attached file(s) and summarize the key information.' });
+    parts.push({
+      type: 'text',
+      text: 'Please analyze the attached file(s) and summarize the key information.',
+    });
   }
 
+  if (parts.length === 0) return '';
+  if (!hasImage) {
+    return parts
+      .filter((p): p is { type: 'text'; text: string } => p.type === 'text')
+      .map((p) => p.text)
+      .join('\n\n');
+  }
   return parts;
 }
 
-function buildSystemInstruction(responseTone?: string, customInstructions?: string): string {
+interface IncomingSkill {
+  name?: string;
+  slug?: string;
+  instructions?: string;
+}
+
+function buildSystemInstruction(
+  responseTone?: string,
+  customInstructions?: string,
+  activeSkills?: IncomingSkill[]
+): string {
   const toneGuide =
     responseTone === 'concise'
       ? 'Keep answers crisp, direct, and scannable with short paragraphs and concise bullet points.'
@@ -166,6 +219,28 @@ function buildSystemInstruction(responseTone?: string, customInstructions?: stri
       ? `\n\nUser preferences:\n${customInstructions.trim().slice(0, 1200)}`
       : '';
 
+  const validSkills = Array.isArray(activeSkills)
+    ? activeSkills
+        .slice(0, 6)
+        .filter(
+          (s) =>
+            s &&
+            typeof s.name === 'string' &&
+            typeof s.instructions === 'string' &&
+            s.instructions.trim().length > 0
+        )
+    : [];
+
+  const skillsBlock =
+    validSkills.length > 0
+      ? `\n\nActive Skills (follow these instructions carefully):\n${validSkills
+          .map(
+            (s) =>
+              `### Skill: ${String(s.name).trim().slice(0, 64)}\n${String(s.instructions).trim().slice(0, 2400)}`
+          )
+          .join('\n\n')}`
+      : '';
+
   const richUiGuide = `
 When visual structure genuinely improves clarity (such as benchmarks, architecture flows, UI layouts, trade-off decisions, or KPI summaries), you may embed compact valid JSON inside one of these fenced code blocks:
 - \`\`\`chart-bar\`\`\` — Horizontal bar benchmark: {"title":"...","subtitle":"...","unit":"ms","items":[{"label":"...","value":136,"highlight":true,"note":"..."}],"sourceLabel":"...","footnote":"..."}
@@ -176,7 +251,133 @@ When visual structure genuinely improves clarity (such as benchmarks, architectu
 - \`\`\`stats\`\`\` — KPI metric strip: {"title":"...","items":[{"label":"...","value":"21 dB","delta":"-38% noise","trend":"up"|"down"|"neutral"}]}
 Only use valid JSON inside these blocks (no comments or trailing commas) and pair them with concise prose.`;
 
-  return `You are Luma, a calm, capable everyday AI assistant. Help the user with general questions, photo and document analysis, writing, brainstorming, and practical problem-solving.\n\nStyle guideline: ${toneGuide}\n${richUiGuide}${custom}`;
+  return `You are Luma, a calm, capable everyday AI assistant powered by Luna. Help the user with general questions, photo and document analysis, writing, brainstorming, and practical problem-solving.\n\nStyle guideline: ${toneGuide}\n${richUiGuide}${skillsBlock}${custom}`;
+}
+
+function extractJsonObject(rawText: string): Record<string, unknown> {
+  // Strip optional <think>...</think> blocks emitted by reasoning models
+  let cleaned = rawText.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+
+  // Strip optional fenced markdown block
+  const fenceMatch = /```(?:json)?\s*([\s\S]*?)```/i.exec(cleaned);
+  if (fenceMatch) {
+    cleaned = fenceMatch[1].trim();
+  }
+
+  try {
+    const direct = JSON.parse(cleaned);
+    if (direct && typeof direct === 'object') return direct as Record<string, unknown>;
+  } catch {
+    // Fallback: slice between first { and last }
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start !== -1 && end > start) {
+      const sliced = JSON.parse(cleaned.slice(start, end + 1));
+      if (sliced && typeof sliced === 'object') return sliced as Record<string, unknown>;
+    }
+  }
+  throw new Error('The model returned an unexpected non-JSON format. Please try again.');
+}
+
+async function callLunaJsonCompletion(
+  systemPrompt: string,
+  userContent: string | OpenAiContentPart[]
+): Promise<Record<string, unknown>> {
+  const apiKey = getLlmApiKey();
+  const baseUrl = getLlmBaseUrl();
+
+  const messages: OpenAiMessage[] = [
+    { role: 'system', content: `${systemPrompt}\n\nRespond with a single valid JSON object only. Do not include markdown fences or commentary outside the JSON object.` },
+    { role: 'user', content: userContent },
+  ];
+
+  const response = await fetch(`${baseUrl}/chat/completions`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model: LOCKED_MODEL,
+      messages,
+      stream: false,
+    }),
+  });
+
+  if (!response.ok) {
+    let detail = `Upstream error (${response.status})`;
+    try {
+      const errJson = (await response.json()) as { error?: { message?: string } | string };
+      if (typeof errJson.error === 'string') {
+        detail = errJson.error;
+      } else if (errJson.error?.message) {
+        detail = errJson.error.message;
+      }
+    } catch {
+      // Keep status error
+    }
+    const err = new Error(detail) as Error & { statusCode?: number };
+    err.statusCode = response.status;
+    throw err;
+  }
+
+  const data = (await response.json()) as {
+    choices?: Array<{ message?: { content?: string } }>;
+  };
+  const text = data.choices?.[0]?.message?.content ?? '';
+  return extractJsonObject(text);
+}
+
+/**
+ * Stateful parser to split inline `<think>...</think>` segments out of streamed content deltas,
+ * in case the upstream `luna` endpoint emits reasoning inside tags instead of `reasoning_content`.
+ */
+class ThinkTagSplitter {
+  private insideThink = false;
+  private buffer = '';
+
+  push(chunk: string): { thought: string; answer: string } {
+    this.buffer += chunk;
+    let thought = '';
+    let answer = '';
+
+    while (this.buffer.length > 0) {
+      if (!this.insideThink) {
+        const openIdx = this.buffer.indexOf('<think>');
+        if (openIdx !== -1) {
+          answer += this.buffer.slice(0, openIdx);
+          this.buffer = this.buffer.slice(openIdx + 7);
+          this.insideThink = true;
+        } else {
+          // Hold back up to 6 trailing chars in case `<think>` is split across chunks
+          const safeLen = Math.max(0, this.buffer.length - 6);
+          answer += this.buffer.slice(0, safeLen);
+          this.buffer = this.buffer.slice(safeLen);
+          break;
+        }
+      } else {
+        const closeIdx = this.buffer.indexOf('</think>');
+        if (closeIdx !== -1) {
+          thought += this.buffer.slice(0, closeIdx);
+          this.buffer = this.buffer.slice(closeIdx + 8);
+          this.insideThink = false;
+        } else {
+          const safeLen = Math.max(0, this.buffer.length - 7);
+          thought += this.buffer.slice(0, safeLen);
+          this.buffer = this.buffer.slice(safeLen);
+          break;
+        }
+      }
+    }
+
+    return { thought, answer };
+  }
+
+  flush(): { thought: string; answer: string } {
+    const remainder = this.buffer;
+    this.buffer = '';
+    return this.insideThink ? { thought: remainder, answer: '' } : { thought: '', answer: remainder };
+  }
 }
 
 export function createApp() {
@@ -186,14 +387,14 @@ export function createApp() {
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
-      model: DEFAULT_MODEL,
-      configured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      model: LOCKED_MODEL,
+      configured: Boolean((process.env.LLM_API_KEY || process.env.OPENAI_API_KEY || '').trim()),
     });
   });
 
-  // Streaming chat endpoint (supports multimodal attachments, expandable thinking summaries, and Google Search references)
+  // Streaming chat endpoint — strictly routes through the OpenAI-compatible proxy using only `luna`
   app.post('/api/chat/stream', async (req, res) => {
-    const { messages, reasoningMode, responseTone, customInstructions, useWebSearch } = req.body ?? {};
+    const { messages, responseTone, customInstructions, activeSkills } = req.body ?? {};
 
     if (!Array.isArray(messages) || messages.length === 0) {
       res.status(400).json({ error: 'At least one message is required.' });
@@ -201,179 +402,279 @@ export function createApp() {
     }
 
     const recentMessages = (messages as IncomingMessage[]).slice(-24);
-    const contents = recentMessages
-      .map((msg) => ({
-        role: msg.role === 'assistant' ? 'model' : 'user',
-        parts: buildPartsFromMessage(msg),
-      }))
-      .filter((entry) => entry.parts.length > 0);
+    const openAiMessages: OpenAiMessage[] = [
+      {
+        role: 'system',
+        content: buildSystemInstruction(responseTone, customInstructions, activeSkills),
+      },
+    ];
 
-    if (contents.length === 0) {
+    for (const msg of recentMessages) {
+      const content = buildOpenAiContent(msg);
+      if (
+        (typeof content === 'string' && content.length > 0) ||
+        (Array.isArray(content) && content.length > 0)
+      ) {
+        openAiMessages.push({
+          role: msg.role === 'assistant' ? 'assistant' : 'user',
+          content,
+        });
+      }
+    }
+
+    if (openAiMessages.length <= 1) {
       res.status(400).json({ error: 'Message content cannot be empty.' });
       return;
     }
 
-    let ai: GoogleGenAI;
+    let apiKey: string;
     try {
-      ai = getAiClient();
+      apiKey = getLlmApiKey();
     } catch (err) {
       const formatted = formatApiError(err);
       res.status(formatted.status).json({ error: formatted.message });
       return;
     }
 
+    const baseUrl = getLlmBaseUrl();
+    const upstreamController = new AbortController();
+    req.on('close', () => {
+      if (!res.writableEnded) {
+        upstreamController.abort();
+      }
+    });
+
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
 
-    const { model, thinkingLevel } = resolveChatModelConfig(reasoningMode);
-    const includeThoughts = reasoningMode !== 'instant';
-    const enableSearch = useWebSearch !== false;
-
-    const seenQueries = new Set<string>();
+    let thoughtStartMs: number | null = null;
+    let thoughtFinishedSent = false;
+    const splitter = new ThinkTagSplitter();
     const refByUrl = new Map<
       string,
       { id: string; index: number; title: string; url: string; domain: string; snippet?: string }
     >();
 
-    let thoughtStartMs: number | null = null;
-    let thoughtFinishedSent = false;
-
-    try {
-      const stream = await ai.models.generateContentStream({
-        model,
-        contents,
-        config: {
-          systemInstruction: buildSystemInstruction(responseTone, customInstructions),
-          thinkingConfig: includeThoughts
-            ? { thinkingLevel, includeThoughts: true }
-            : { thinkingLevel },
-          tools: enableSearch ? [{ googleSearch: {} }] : undefined,
-        },
-      });
-
-      for await (const chunk of stream) {
-        if (res.writableEnded) break;
-
-        const candidate = chunk.candidates?.[0];
-        const parts = candidate?.content?.parts;
-
-        if (Array.isArray(parts) && parts.length > 0) {
-          for (const rawPart of parts) {
-            const part = rawPart as { thought?: boolean; text?: string };
-            if (!part.text) continue;
-
-            if (part.thought) {
-              if (thoughtStartMs === null) thoughtStartMs = Date.now();
-              res.write(`data: ${JSON.stringify({ thoughtDelta: part.text })}\n\n`);
-            } else {
-              if (thoughtStartMs !== null && !thoughtFinishedSent) {
-                thoughtFinishedSent = true;
-                res.write(
-                  `data: ${JSON.stringify({ thinkingDurationMs: Math.max(300, Date.now() - thoughtStartMs) })}\n\n`
-                );
-              }
-              res.write(`data: ${JSON.stringify({ delta: part.text })}\n\n`);
-            }
-          }
-        } else if (chunk.text) {
-          if (thoughtStartMs !== null && !thoughtFinishedSent) {
-            thoughtFinishedSent = true;
-            res.write(
-              `data: ${JSON.stringify({ thinkingDurationMs: Math.max(300, Date.now() - thoughtStartMs) })}\n\n`
-            );
-          }
-          res.write(`data: ${JSON.stringify({ delta: chunk.text })}\n\n`);
-        }
-
-        // Extract Google Search grounding queries & references
-        const grounding = candidate?.groundingMetadata as
-          | {
-              webSearchQueries?: string[];
-              groundingChunks?: Array<{ web?: { uri?: string; title?: string } }>;
-              groundingSupports?: Array<{
-                segment?: { text?: string };
-                groundingChunkIndices?: number[];
-              }>;
-            }
-          | undefined;
-
-        if (grounding) {
-          if (Array.isArray(grounding.webSearchQueries) && grounding.webSearchQueries.length > 0) {
-            let addedQuery = false;
-            for (const q of grounding.webSearchQueries) {
-              const cleaned = typeof q === 'string' ? q.trim().slice(0, 160) : '';
-              if (cleaned && !seenQueries.has(cleaned)) {
-                seenQueries.add(cleaned);
-                addedQuery = true;
-              }
-            }
-            if (addedQuery) {
-              res.write(`data: ${JSON.stringify({ searchQueries: Array.from(seenQueries) })}\n\n`);
-            }
-          }
-
-          if (Array.isArray(grounding.groundingChunks) && grounding.groundingChunks.length > 0) {
-            // Map chunk index -> first supporting snippet text if provided
-            const snippetByChunkIdx = new Map<number, string>();
-            if (Array.isArray(grounding.groundingSupports)) {
-              for (const sup of grounding.groundingSupports) {
-                const text = sup.segment?.text?.trim();
-                if (!text || !Array.isArray(sup.groundingChunkIndices)) continue;
-                for (const idx of sup.groundingChunkIndices) {
-                  if (!snippetByChunkIdx.has(idx)) {
-                    snippetByChunkIdx.set(idx, text.slice(0, 180));
-                  }
-                }
-              }
-            }
-
-            let addedRef = false;
-            grounding.groundingChunks.forEach((gc, chunkIdx) => {
-              const rawUri = gc.web?.uri?.trim();
-              if (!rawUri) return;
-              try {
-                const parsedUrl = new URL(rawUri);
-                if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') return;
-                const safeUrl = parsedUrl.toString();
-                if (refByUrl.has(safeUrl)) return;
-
-                const domain = parsedUrl.hostname.replace(/^www\./, '');
-                const title = (gc.web?.title?.trim() || domain).slice(0, 140);
-                const nextIndex = refByUrl.size + 1;
-                refByUrl.set(safeUrl, {
-                  id: `ref-${nextIndex}`,
-                  index: nextIndex,
-                  title,
-                  url: safeUrl,
-                  domain,
-                  snippet: snippetByChunkIdx.get(chunkIdx),
-                });
-                addedRef = true;
-              } catch {
-                // Skip invalid URLs
-              }
-            });
-
-            if (addedRef) {
-              res.write(`data: ${JSON.stringify({ references: Array.from(refByUrl.values()) })}\n\n`);
-            }
-          }
-        }
-      }
-
+    const emitThinkingDoneIfNeeded = () => {
       if (thoughtStartMs !== null && !thoughtFinishedSent && !res.writableEnded) {
+        thoughtFinishedSent = true;
         res.write(
           `data: ${JSON.stringify({ thinkingDurationMs: Math.max(300, Date.now() - thoughtStartMs) })}\n\n`
         );
       }
+    };
+
+    const addSafeReference = (rawUrl?: string, rawTitle?: string, snippet?: string): boolean => {
+      if (!rawUrl || typeof rawUrl !== 'string') return false;
+      try {
+        const parsed = new URL(rawUrl.trim());
+        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+        const safeUrl = parsed.toString();
+        if (refByUrl.has(safeUrl)) return false;
+        const domain = parsed.hostname.replace(/^www\./, '');
+        const nextIndex = refByUrl.size + 1;
+        refByUrl.set(safeUrl, {
+          id: `ref-${nextIndex}`,
+          index: nextIndex,
+          title: (rawTitle?.trim() || domain).slice(0, 140),
+          url: safeUrl,
+          domain,
+          snippet: snippet?.trim().slice(0, 180),
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    try {
+      const upstream = await fetch(`${baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model: LOCKED_MODEL,
+          messages: openAiMessages,
+          stream: true,
+        }),
+        signal: upstreamController.signal,
+      });
+
+      if (!upstream.ok) {
+        let detail = `Upstream error (${upstream.status})`;
+        try {
+          const errJson = (await upstream.json()) as { error?: { message?: string } | string };
+          if (typeof errJson.error === 'string') {
+            detail = errJson.error;
+          } else if (errJson.error?.message) {
+            detail = errJson.error.message;
+          }
+        } catch {
+          // Keep status fallback
+        }
+        const err = new Error(detail) as Error & { statusCode?: number };
+        err.statusCode = upstream.status;
+        throw err;
+      }
+
+      const contentType = upstream.headers.get('content-type') || '';
+
+      // Handle non-SSE JSON fallback if the proxy returns a single JSON completion
+      if (contentType.includes('application/json')) {
+        const payload = (await upstream.json()) as {
+          choices?: Array<{
+            message?: {
+              content?: string;
+              reasoning_content?: string;
+              reasoning?: string;
+            };
+          }>;
+          citations?: string[];
+        };
+        const msg = payload.choices?.[0]?.message;
+        const reasoning = msg?.reasoning_content || msg?.reasoning;
+        if (reasoning && !res.writableEnded) {
+          res.write(`data: ${JSON.stringify({ thoughtDelta: reasoning })}\n\n`);
+          res.write(`data: ${JSON.stringify({ thinkingDurationMs: 1200 })}\n\n`);
+        }
+        if (msg?.content && !res.writableEnded) {
+          const split = splitter.push(msg.content);
+          const tail = splitter.flush();
+          const fullThought = split.thought + tail.thought;
+          const fullAnswer = split.answer + tail.answer;
+          if (fullThought) {
+            res.write(`data: ${JSON.stringify({ thoughtDelta: fullThought })}\n\n`);
+            res.write(`data: ${JSON.stringify({ thinkingDurationMs: 1200 })}\n\n`);
+          }
+          if (fullAnswer) {
+            res.write(`data: ${JSON.stringify({ delta: fullAnswer })}\n\n`);
+          }
+        }
+        if (Array.isArray(payload.citations)) {
+          let added = false;
+          for (const url of payload.citations) {
+            if (addSafeReference(url)) added = true;
+          }
+          if (added && !res.writableEnded) {
+            res.write(`data: ${JSON.stringify({ references: Array.from(refByUrl.values()) })}\n\n`);
+          }
+        }
+        if (!res.writableEnded) {
+          res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
+          res.end();
+        }
+        return;
+      }
+
+      if (!upstream.body) {
+        throw new Error('Upstream response stream was empty.');
+      }
+
+      const reader = upstream.body.getReader();
+      const decoder = new TextDecoder();
+      let sseBuffer = '';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (res.writableEnded) break;
+
+        sseBuffer += decoder.decode(value, { stream: true });
+        const lines = sseBuffer.split(/\r?\n/);
+        sseBuffer = lines.pop() ?? '';
+
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line.startsWith('data:')) continue;
+          const dataStr = line.slice(5).trim();
+          if (!dataStr || dataStr === '[DONE]') continue;
+
+          try {
+            const parsed = JSON.parse(dataStr) as {
+              choices?: Array<{
+                delta?: {
+                  content?: string | null;
+                  reasoning_content?: string | null;
+                  reasoning?: string | null;
+                  thinking?: string | null;
+                  annotations?: Array<{
+                    url_citation?: { url?: string; title?: string; content?: string };
+                  }>;
+                };
+              }>;
+              citations?: string[];
+            };
+
+            const delta = parsed.choices?.[0]?.delta;
+            const reasoningChunk =
+              delta?.reasoning_content || delta?.reasoning || delta?.thinking || '';
+
+            if (reasoningChunk) {
+              if (thoughtStartMs === null) thoughtStartMs = Date.now();
+              res.write(`data: ${JSON.stringify({ thoughtDelta: reasoningChunk })}\n\n`);
+            }
+
+            if (typeof delta?.content === 'string' && delta.content.length > 0) {
+              const { thought, answer } = splitter.push(delta.content);
+              if (thought) {
+                if (thoughtStartMs === null) thoughtStartMs = Date.now();
+                res.write(`data: ${JSON.stringify({ thoughtDelta: thought })}\n\n`);
+              }
+              if (answer) {
+                emitThinkingDoneIfNeeded();
+                res.write(`data: ${JSON.stringify({ delta: answer })}\n\n`);
+              }
+            }
+
+            // Collect optional web citations/annotations if emitted by the proxy
+            let addedRef = false;
+            if (Array.isArray(parsed.citations)) {
+              for (const url of parsed.citations) {
+                if (addSafeReference(url)) addedRef = true;
+              }
+            }
+            if (Array.isArray(delta?.annotations)) {
+              for (const ann of delta.annotations) {
+                const cit = ann.url_citation;
+                if (cit?.url && addSafeReference(cit.url, cit.title, cit.content)) {
+                  addedRef = true;
+                }
+              }
+            }
+            if (addedRef) {
+              res.write(`data: ${JSON.stringify({ references: Array.from(refByUrl.values()) })}\n\n`);
+            }
+          } catch {
+            // Skip partial or malformed keep-alive frames
+          }
+        }
+      }
+
+      // Flush any trailing buffered characters from ThinkTagSplitter
+      const tail = splitter.flush();
+      if (tail.thought && !res.writableEnded) {
+        if (thoughtStartMs === null) thoughtStartMs = Date.now();
+        res.write(`data: ${JSON.stringify({ thoughtDelta: tail.thought })}\n\n`);
+      }
+      if (tail.answer && !res.writableEnded) {
+        emitThinkingDoneIfNeeded();
+        res.write(`data: ${JSON.stringify({ delta: tail.answer })}\n\n`);
+      }
+      emitThinkingDoneIfNeeded();
 
       if (!res.writableEnded) {
         res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
         res.end();
       }
     } catch (err) {
+      if (upstreamController.signal.aborted) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
       const formatted = formatApiError(err);
       if (!res.writableEnded) {
         res.write(`data: ${JSON.stringify({ error: formatted.message })}\n\n`);
@@ -382,7 +683,7 @@ export function createApp() {
     }
   });
 
-  // Structured Document Studio generator / refiner
+  // Structured Document Studio generator / refiner (model locked to `luna`)
   app.post('/api/tools/document', async (req, res) => {
     const { prompt, existingContent, refinementInstruction, attachments } = req.body ?? {};
     const promptText = typeof prompt === 'string' ? prompt.trim().slice(0, 8000) : '';
@@ -393,8 +694,7 @@ export function createApp() {
     }
 
     try {
-      const ai = getAiClient();
-      const userParts = buildPartsFromMessage({
+      const userContent = buildOpenAiContent({
         role: 'user',
         content: existingContent
           ? `Refine the following document according to this instruction:\n${String(refinementInstruction || promptText).slice(0, 4000)}\n\nExisting document:\n${String(existingContent).slice(0, 24000)}`
@@ -402,38 +702,16 @@ export function createApp() {
         attachments: Array.isArray(attachments) ? attachments : [],
       });
 
-      const response = await ai.models.generateContent({
-        model: DEFAULT_MODEL,
-        contents: [{ role: 'user', parts: userParts }],
-        config: {
-          systemInstruction:
-            'You are an expert editor and document writer. Return clean, well-structured Markdown prose with clear ## section headings, concise paragraphs, bullet points or tables where useful, and zero filler.',
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              title: { type: Type.STRING, description: 'Clear document title' },
-              subtitle: { type: Type.STRING, description: 'Short 1-line subtitle or metadata line' },
-              category: {
-                type: Type.STRING,
-                description: 'Short document type such as Brief, Memo, Report, Guide, or Proposal',
-              },
-              summary: {
-                type: Type.STRING,
-                description: 'One concise sentence summarizing the document or what changed',
-              },
-              content: {
-                type: Type.STRING,
-                description: 'Full document body in clean Markdown (do not repeat the main title as H1)',
-              },
-            },
-            required: ['title', 'subtitle', 'category', 'summary', 'content'],
-          },
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        },
-      });
+      const parsed = await callLunaJsonCompletion(
+        `You are an expert editor and document writer. Return a JSON object with exact keys:
+- "title": string (clear document title)
+- "subtitle": string (short 1-line subtitle or metadata line)
+- "category": string (Brief, Memo, Report, Guide, or Proposal)
+- "summary": string (one concise sentence summarizing the document or what changed)
+- "content": string (full document body in clean Markdown with ## section headings, without repeating the main title as H1)`,
+        userContent
+      );
 
-      const parsed = JSON.parse((response.text ?? '{}').trim());
       res.json({
         title: String(parsed.title || 'Untitled Document').slice(0, 160),
         subtitle: String(parsed.subtitle || '').slice(0, 220),
@@ -447,7 +725,7 @@ export function createApp() {
     }
   });
 
-  // Structured Presentation / PPT Deck Designer & Refiner
+  // Structured Presentation / PPT Deck Designer & Refiner (model locked to `luna`)
   app.post('/api/tools/slides', async (req, res) => {
     const { prompt, slideCount, theme, attachments, existingSlides, refinementInstruction } =
       req.body ?? {};
@@ -460,82 +738,45 @@ export function createApp() {
     }
 
     try {
-      const ai = getAiClient();
       const requestBody =
         existingSlides && refinementInstruction
           ? `Revise the following presentation deck to address every review comment cleanly while keeping strong visual variety:\n\nReview comments:\n${String(refinementInstruction).slice(0, 4000)}\n\nCurrent slides JSON:\n${JSON.stringify(existingSlides).slice(0, 24000)}`
           : `Design a crisp, executive-ready ${targetSlides}-slide presentation deck about:\n${promptText}`;
 
-      const userParts = buildPartsFromMessage({
+      const userContent = buildOpenAiContent({
         role: 'user',
         content: requestBody,
         attachments: Array.isArray(attachments) ? attachments : [],
       });
 
-      const response = await ai.models.generateContent({
-        model: DEFAULT_MODEL,
-        contents: [{ role: 'user', parts: userParts }],
-        config: {
-          systemInstruction:
-            'You are a presentation designer. Create clear, scannable slides with strong headlines, short punchy bullets (max 4 per slide, <= 16 words each), and varied layouts: start with "title", mix "bullets", "metrics", "two-column", and "quote", and end with "closing". Include concise speaker notes for each slide.',
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              title: { type: Type.STRING },
-              subtitle: { type: Type.STRING },
-              summary: { type: Type.STRING, description: 'One concise sentence for the chat feed' },
-              suggestedTheme: {
-                type: Type.STRING,
-                description: 'One of: editorial, executive, minimal, warm',
-              },
-              slides: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    layout: {
-                      type: Type.STRING,
-                      description: 'One of: title, bullets, two-column, metrics, quote, closing',
-                    },
-                    title: { type: Type.STRING },
-                    subtitle: { type: Type.STRING },
-                    bullets: { type: Type.ARRAY, items: { type: Type.STRING } },
-                    rightTitle: { type: Type.STRING },
-                    rightBullets: { type: Type.ARRAY, items: { type: Type.STRING } },
-                    metrics: {
-                      type: Type.ARRAY,
-                      items: {
-                        type: Type.OBJECT,
-                        properties: {
-                          label: { type: Type.STRING },
-                          value: { type: Type.STRING },
-                          note: { type: Type.STRING },
-                        },
-                        required: ['label', 'value'],
-                      },
-                    },
-                    quote: { type: Type.STRING },
-                    quoteAuthor: { type: Type.STRING },
-                    speakerNotes: { type: Type.STRING },
-                  },
-                  required: ['layout', 'title'],
-                },
-              },
-            },
-            required: ['title', 'subtitle', 'summary', 'slides'],
-          },
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        },
-      });
+      const parsed = await callLunaJsonCompletion(
+        `You are a presentation designer. Return a JSON object with exact keys:
+- "title": string
+- "subtitle": string
+- "summary": string (one concise sentence for the chat feed)
+- "suggestedTheme": "editorial" | "executive" | "minimal" | "warm"
+- "slides": array of slide objects, each with:
+  - "layout": "title" | "bullets" | "two-column" | "metrics" | "quote" | "closing"
+  - "title": string
+  - "subtitle"?: string
+  - "bullets"?: string[] (max 4 concise bullets, <= 16 words each)
+  - "rightTitle"?: string
+  - "rightBullets"?: string[]
+  - "metrics"?: Array<{"label": string, "value": string, "note"?: string}>
+  - "quote"?: string
+  - "quoteAuthor"?: string
+  - "speakerNotes"?: string
+Start with "title", mix layouts, and end with "closing".`,
+        userContent
+      );
 
-      const parsed = JSON.parse((response.text ?? '{}').trim());
       const validThemes = new Set(['editorial', 'executive', 'minimal', 'warm']);
       const validLayouts = new Set(['title', 'bullets', 'two-column', 'metrics', 'quote', 'closing']);
+      const suggested = String(parsed.suggestedTheme || '');
       const chosenTheme = validThemes.has(theme)
         ? theme
-        : validThemes.has(parsed.suggestedTheme)
-          ? parsed.suggestedTheme
+        : validThemes.has(suggested)
+          ? suggested
           : 'editorial';
 
       const slides = Array.isArray(parsed.slides)
@@ -581,7 +822,7 @@ export function createApp() {
     }
   });
 
-  // Visual / Vector Artwork & Diagram Studio
+  // Visual / Vector Artwork & Diagram Studio (model locked to `luna`)
   app.post('/api/tools/visual', async (req, res) => {
     const { prompt, style, aspectRatio, existingSvg, refinementInstruction } = req.body ?? {};
     const promptText = typeof prompt === 'string' ? prompt.trim().slice(0, 4000) : '';
@@ -604,35 +845,16 @@ export function createApp() {
         : `Design a rich, art-directed SVG visual (${chosenStyle} style, viewBox="${viewBox}") for: ${promptText}`;
 
     try {
-      const ai = getAiClient();
-      const response = await ai.models.generateContent({
-        model: DEFAULT_MODEL,
-        contents: contentPrompt,
-        config: {
-          systemInstruction: `You are a senior visual designer and illustrator crafting clean, refined SVG artwork and diagrams. Produce valid, self-contained <svg xmlns="http://www.w3.org/2000/svg" viewBox="${viewBox}"> markup with layered gradients, geometric composition, balanced whitespace, and cohesive color harmony (4-5 colors). NEVER include <script>, <foreignObject>, external URLs, or event handlers. Ensure all text fits cleanly inside the viewBox without clipping.`,
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              title: { type: Type.STRING, description: 'Short 2-5 word artwork title' },
-              summary: { type: Type.STRING, description: 'One concise sentence for the chat feed' },
-              palette: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-                description: '4 to 5 hex colors used in the SVG',
-              },
-              svgMarkup: {
-                type: Type.STRING,
-                description: `Complete self-contained <svg xmlns="http://www.w3.org/2000/svg" viewBox="${viewBox}">...</svg> markup`,
-              },
-            },
-            required: ['title', 'summary', 'palette', 'svgMarkup'],
-          },
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        },
-      });
+      const parsed = await callLunaJsonCompletion(
+        `You are a senior visual designer crafting clean, refined SVG artwork and diagrams. Produce valid, self-contained <svg xmlns="http://www.w3.org/2000/svg" viewBox="${viewBox}"> markup with layered gradients, geometric composition, balanced whitespace, and cohesive color harmony (4-5 colors). NEVER include <script>, <foreignObject>, external URLs, or event handlers.
+Return a JSON object with exact keys:
+- "title": string (short 2-5 word artwork title)
+- "summary": string (one concise sentence for the chat feed)
+- "palette": string[] (4 to 5 hex colors used in the SVG)
+- "svgMarkup": string (complete self-contained <svg ...>...</svg> markup)`,
+        contentPrompt
+      );
 
-      const parsed = JSON.parse((response.text ?? '{}').trim());
       const safeSvg = sanitizeSvgMarkup(String(parsed.svgMarkup || ''), ratio);
       const palette = Array.isArray(parsed.palette)
         ? parsed.palette
@@ -655,7 +877,7 @@ export function createApp() {
     }
   });
 
-  // Interactive HTML Page / Prototype Builder & Refiner
+  // Interactive HTML Page / Prototype Builder & Refiner (model locked to `luna`)
   app.post('/api/tools/html', async (req, res) => {
     const { prompt, existingHtml, refinementInstruction, attachments } = req.body ?? {};
     const promptText = typeof prompt === 'string' ? prompt.trim().slice(0, 8000) : '';
@@ -666,43 +888,27 @@ export function createApp() {
     }
 
     try {
-      const ai = getAiClient();
       const requestBody =
         existingHtml && refinementInstruction
           ? `Revise the following single-file HTML page to address every review comment cleanly:\n\nReview comments:\n${String(refinementInstruction).slice(0, 4000)}\n\nExisting HTML:\n${String(existingHtml).slice(0, 30000)}`
           : `Build a polished, responsive, self-contained single-file HTML5 document (with inline <style> and optional vanilla <script> interactivity) for:\n${promptText}`;
 
-      const userParts = buildPartsFromMessage({
+      const userContent = buildOpenAiContent({
         role: 'user',
         content: requestBody,
         attachments: Array.isArray(attachments) ? attachments : [],
       });
 
-      const response = await ai.models.generateContent({
-        model: DEFAULT_MODEL,
-        contents: [{ role: 'user', parts: userParts }],
-        config: {
-          systemInstruction:
-            'You are a senior frontend designer creating clean, responsive, self-contained HTML5 prototypes, landing cards, interactive tools, and visual pages. Use crisp typography, generous whitespace, modern CSS inside <style>, and lightweight vanilla JS inside <script> when interactivity helps. Do NOT rely on external CDN scripts or broken external image URLs. Never include <base> tags or meta-refresh redirects.',
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              title: { type: Type.STRING, description: 'Short descriptive page title' },
-              subtitle: { type: Type.STRING, description: 'Brief 1-line description of what this HTML page does' },
-              summary: { type: Type.STRING, description: 'One concise sentence for the chat thread' },
-              html: {
-                type: Type.STRING,
-                description: 'Complete self-contained <!doctype html> document with inline CSS and optional JS',
-              },
-            },
-            required: ['title', 'subtitle', 'summary', 'html'],
-          },
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        },
-      });
+      const parsed = await callLunaJsonCompletion(
+        `You are a senior frontend designer creating clean, responsive, self-contained HTML5 prototypes, landing cards, interactive tools, and visual pages. Use crisp typography, generous whitespace, modern CSS inside <style>, and lightweight vanilla JS inside <script> when interactivity helps. Do NOT rely on external CDN scripts or broken external image URLs. Never include <base> tags or meta-refresh redirects.
+Return a JSON object with exact keys:
+- "title": string (short descriptive page title)
+- "subtitle": string (brief 1-line description of what this HTML page does)
+- "summary": string (one concise sentence for the chat thread)
+- "html": string (complete self-contained <!doctype html> document with inline CSS and optional JS)`,
+        userContent
+      );
 
-      const parsed = JSON.parse((response.text ?? '{}').trim());
       res.json({
         title: String(parsed.title || 'HTML Prototype').slice(0, 140),
         subtitle: String(parsed.subtitle || 'Interactive single-file HTML').slice(0, 200),
@@ -725,7 +931,7 @@ async function startServer() {
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -738,7 +944,7 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Luma server listening on http://0.0.0.0:${PORT}`);
+    console.log(`Luma server listening on http://0.0.0.0:${PORT} (model: ${LOCKED_MODEL})`);
   });
 }
 

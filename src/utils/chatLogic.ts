@@ -383,3 +383,71 @@ export function extractUserTurns(messages: ChatMessage[]): UserTurnNavItem[] {
 
   return turns;
 }
+
+export function slugifySkillName(input: string): string {
+  const slug = input
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40);
+  return slug || 'custom-skill';
+}
+
+/** Parses a SKILL.md file with optional YAML frontmatter (`name`, `description`) into skill fields */
+export function parseSkillMarkdown(
+  rawText: string,
+  fallbackName = 'Imported Skill'
+): { name: string; slug: string; description: string; instructions: string } {
+  const normalized = rawText.replace(/\r\n/g, '\n').trim();
+  const frontmatterMatch = /^---\n([\s\S]*?)\n---\n?([\s\S]*)$/.exec(normalized);
+
+  let name = fallbackName.replace(/\.(md|markdown|txt)$/i, '').trim() || 'Imported Skill';
+  let description = '';
+  let body = normalized;
+
+  if (frontmatterMatch) {
+    const fm = frontmatterMatch[1];
+    body = frontmatterMatch[2].trim();
+
+    const nameMatch = /^name:\s*(.+)$/im.exec(fm);
+    if (nameMatch) {
+      name = nameMatch[1].trim().replace(/^["']|["']$/g, '');
+    }
+    const descMatch = /^description:\s*(.+)$/im.exec(fm);
+    if (descMatch) {
+      description = descMatch[1].trim().replace(/^["']|["']$/g, '');
+    }
+  } else {
+    const headingMatch = /^#\s+(.+)$/m.exec(normalized);
+    if (headingMatch) {
+      name = headingMatch[1].trim();
+    }
+  }
+
+  if (!description) {
+    const firstLine = body
+      .split('\n')
+      .map((l) => l.replace(/^#+\s*/, '').trim())
+      .find((l) => l.length > 0);
+    description = firstLine ? firstLine.slice(0, 140) : 'Custom markdown skill instructions.';
+  }
+
+  return {
+    name: name.slice(0, 64),
+    slug: slugifySkillName(name),
+    description: description.slice(0, 180),
+    instructions: body.slice(0, 8000),
+  };
+}
+
+/** Formats a skill into portable SKILL.md format with YAML frontmatter */
+export function formatSkillMarkdown(skill: {
+  name: string;
+  slug: string;
+  description: string;
+  instructions: string;
+}): string {
+  const safeDesc = skill.description.replace(/\n+/g, ' ').replace(/"/g, "'");
+  return `---\nname: ${skill.slug || slugifySkillName(skill.name)}\ndescription: "${safeDesc}"\n---\n\n# ${skill.name}\n\n${skill.instructions.trim()}\n`;
+}

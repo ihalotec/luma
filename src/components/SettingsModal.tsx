@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import { Download, RotateCcw, Trash2, X } from 'lucide-react';
-import type { ReasoningMode, ResponseTone, UserSettings } from '../types/chat';
+import type { ResponseTone, UserSettings } from '../types/chat';
 
 interface SettingsModalProps {
   open: boolean;
@@ -82,37 +82,17 @@ export function SettingsModal({
             </div>
           </div>
 
-          {/* Default Model */}
+          {/* Active Model */}
           <div className="flex items-center justify-between gap-4">
             <div>
-              <p className="font-medium text-neutral-900 dark:text-neutral-100">Default model</p>
+              <p className="font-medium text-neutral-900 dark:text-neutral-100">Active model</p>
               <p className="text-xs text-neutral-500 dark:text-neutral-400">
-                Instant for speed, Auto for everyday tasks, Thinking for deeper analysis
+                All chat and studio requests are routed exclusively to luna
               </p>
             </div>
-            <div className="flex rounded-lg bg-neutral-100 p-1 dark:bg-neutral-800">
-              {(
-                [
-                  { id: 'instant' as ReasoningMode, label: 'Instant' },
-                  { id: 'fast' as ReasoningMode, label: 'Auto' },
-                  { id: 'deep' as ReasoningMode, label: 'Thinking' },
-                ]
-              ).map((mode) => (
-                <button
-                  key={mode.id}
-                  type="button"
-                  onClick={() => onUpdateSettings({ reasoningMode: mode.id })}
-                  aria-pressed={settings.reasoningMode === mode.id}
-                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
-                    settings.reasoningMode === mode.id
-                      ? 'bg-white text-neutral-900 shadow-xs dark:bg-[#323232] dark:text-white'
-                      : 'text-neutral-600 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-white'
-                  }`}
-                >
-                  {mode.label}
-                </button>
-              ))}
-            </div>
+            <span className="rounded-lg border border-neutral-200 bg-neutral-50 px-3 py-1 font-mono text-xs font-medium text-neutral-800 dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-200">
+              luna
+            </span>
           </div>
 
           {/* Default Tone */}
