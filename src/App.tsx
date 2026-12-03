@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
+  ArrowLeft,
   ArrowUpRight,
   Code2,
   Folder,
@@ -26,6 +27,7 @@ import type {
   UserSettings,
   VisualArtifact,
   WorkspaceSkill,
+  WorkspaceView,
 } from './types/chat';
 import {
   formatArtifactCommentsForChat,
@@ -53,8 +55,8 @@ import { ChatComposer, filesToAttachments } from './components/ChatComposer';
 import { MessageList } from './components/MessageList';
 import { MessageDotNav } from './components/MessageDotNav';
 import { StudioPanel } from './components/StudioPanel';
-import { SettingsModal } from './components/SettingsModal';
-import { SkillsModal } from './components/SkillsModal';
+import { SettingsPage } from './components/SettingsPage';
+import { SkillsPage } from './components/SkillsPage';
 import { LumaMark } from './components/LumaMark';
 
 const STORAGE_THREADS_KEY = 'luma_workspace_threads_v2';
@@ -211,8 +213,7 @@ export default function App() {
   const [isTemporaryMode, setIsTemporaryMode] = useState(false);
 
   const [sidebarMode, setSidebarMode] = useState<SidebarMode>(loadInitialSidebarMode);
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const [skillsModalOpen, setSkillsModalOpen] = useState(false);
+  const [activeView, setActiveView] = useState<WorkspaceView>('chat');
 
   const [composerValue, setComposerValue] = useState('');
   const [toolMode, setToolMode] = useState<ToolMode>('chat');
@@ -435,6 +436,7 @@ export default function App() {
   const handleNewChat = useCallback((nextToolMode: ToolMode = 'chat', projectId: string | null = null) => {
     abortRef.current?.abort();
     setIsBusy(false);
+    setActiveView('chat');
     setActiveThreadId(null);
     setActiveProjectId(projectId);
     setTemporaryMessages([]);
@@ -950,6 +952,7 @@ export default function App() {
   const handleSelectThread = (threadId: string) => {
     abortRef.current?.abort();
     setIsBusy(false);
+    setActiveView('chat');
     setIsTemporaryMode(false);
     setActiveThreadId(threadId);
 
@@ -1109,6 +1112,7 @@ export default function App() {
   const handleWindowDrop = async (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setIsWindowDraggingFile(false);
+    if (activeView !== 'chat') return;
     if (!e.dataTransfer.files?.length) return;
     const { accepted, error } = await filesToAttachments(e.dataTransfer.files, attachments.length);
     if (error) {
@@ -1122,11 +1126,12 @@ export default function App() {
   };
 
   const isEmptyState = currentMessages.length === 0;
+  const showStudioPanel = activeView === 'chat' && Boolean(activeArtifact);
 
   return (
     <div
       onDragOver={(e) => {
-        if (e.dataTransfer.types.includes('Files')) {
+        if (activeView === 'chat' && e.dataTransfer.types.includes('Files')) {
           e.preventDefault();
           setIsWindowDraggingFile(true);
         }
@@ -1146,6 +1151,7 @@ export default function App() {
         mode={sidebarMode}
         onCycleMode={cycleSidebarMode}
         onSetMode={setSidebarMode}
+        activeView={activeView}
         projects={projects}
         activeProjectId={activeProjectId}
         threads={threads}
@@ -1175,20 +1181,20 @@ export default function App() {
         onDeleteProject={handleDeleteProject}
         onMoveThreadToProject={handleMoveThreadToProject}
         enabledSkillCount={enabledSkills.length}
-        onOpenSkills={() => setSkillsModalOpen(true)}
+        onOpenSkills={() => setActiveView('skills')}
         onToggleTheme={() =>
           setSettings((prev) => ({
             ...prev,
             theme: prev.theme === 'dark' ? 'light' : 'dark',
           }))
         }
-        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenSettings={() => setActiveView('settings')}
       />
 
-      {/* Center Chat Column + Full-Height Right Studio Panel (matching left sidebar height) */}
+      {/* Center Workspace Column + Full-Height Right Studio Panel (matching left sidebar height) */}
       <div ref={splitContainerRef} className="relative flex min-w-0 flex-1 overflow-hidden">
         <div className="flex min-w-0 flex-1 flex-col">
-          {/* Clean Minimalist Top Bar (model selector moved right onto the chatbox) */}
+          {/* Clean Minimalist Top Bar */}
           <header className="no-print flex h-14 shrink-0 items-center justify-between gap-4 border-b border-neutral-200/70 px-3 sm:px-5 dark:border-neutral-800/80">
             <div className="flex min-w-0 items-center gap-2">
               {/* 3-State Sidebar Trigger when Sidebar is Hidden */}
@@ -1204,25 +1210,43 @@ export default function App() {
                 </button>
               )}
 
-              {/* Clean Breadcrumb: Luma / Project / Thread */}
+              {/* Clean Breadcrumb: Luma / Page or Luma / Project / Thread */}
               <div className="flex min-w-0 items-center gap-2 text-sm">
-                <span className="font-semibold tracking-tight whitespace-nowrap text-neutral-900 dark:text-neutral-100">
-                  Luma
-                </span>
-                {currentProject && (
+                {activeView === 'chat' ? (
                   <>
-                    <span className="text-neutral-300 dark:text-neutral-700">/</span>
-                    <span className="inline-flex max-w-[160px] items-center gap-1.5 truncate text-xs font-medium text-neutral-600 dark:text-neutral-300">
-                      <Folder className="h-3.5 w-3.5 shrink-0 text-teal-700 dark:text-teal-400" />
-                      <span className="truncate">{currentProject.name}</span>
+                    <span className="font-semibold tracking-tight whitespace-nowrap text-neutral-900 dark:text-neutral-100">
+                      Luma
                     </span>
+                    {currentProject && (
+                      <>
+                        <span className="text-neutral-300 dark:text-neutral-700">/</span>
+                        <span className="inline-flex max-w-[160px] items-center gap-1.5 truncate text-xs font-medium text-neutral-600 dark:text-neutral-300">
+                          <Folder className="h-3.5 w-3.5 shrink-0 text-teal-700 dark:text-teal-400" />
+                          <span className="truncate">{currentProject.name}</span>
+                        </span>
+                      </>
+                    )}
+                    {activeThread && (
+                      <>
+                        <span className="hidden text-neutral-300 sm:inline dark:text-neutral-700">/</span>
+                        <span className="hidden max-w-[260px] truncate text-xs text-neutral-500 sm:inline dark:text-neutral-400">
+                          {activeThread.title}
+                        </span>
+                      </>
+                    )}
                   </>
-                )}
-                {activeThread && (
+                ) : (
                   <>
-                    <span className="hidden text-neutral-300 sm:inline dark:text-neutral-700">/</span>
-                    <span className="hidden max-w-[260px] truncate text-xs text-neutral-500 sm:inline dark:text-neutral-400">
-                      {activeThread.title}
+                    <button
+                      type="button"
+                      onClick={() => setActiveView('chat')}
+                      className="rounded-md font-semibold tracking-tight whitespace-nowrap text-neutral-500 transition-colors hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100"
+                    >
+                      Luma
+                    </button>
+                    <span className="text-neutral-300 dark:text-neutral-700">/</span>
+                    <span className="font-medium whitespace-nowrap text-neutral-900 dark:text-neutral-100">
+                      {activeView === 'skills' ? 'Skills' : 'Settings'}
                     </span>
                   </>
                 )}
@@ -1230,20 +1254,65 @@ export default function App() {
             </div>
 
             <div className="flex shrink-0 items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => handleNewChat('chat', activeProjectId)}
-                aria-label="New chat"
-                title="New chat (⌘K)"
-                className="flex h-9 w-9 items-center justify-center rounded-lg text-neutral-600 transition-colors hover:bg-neutral-100 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white"
-              >
-                <Plus className="h-[18px] w-[18px]" />
-              </button>
+              {activeView !== 'chat' ? (
+                <button
+                  type="button"
+                  onClick={() => setActiveView('chat')}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-neutral-200 px-3 py-1.5 text-xs font-medium whitespace-nowrap text-neutral-700 transition-colors hover:bg-neutral-50 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:border-neutral-700 dark:text-neutral-200 dark:hover:bg-neutral-800 dark:hover:text-white"
+                >
+                  <ArrowLeft className="h-3.5 w-3.5" />
+                  <span>Back to chat</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => handleNewChat('chat', activeProjectId)}
+                  aria-label="New chat"
+                  title="New chat (⌘K)"
+                  className="flex h-9 w-9 items-center justify-center rounded-lg text-neutral-600 transition-colors hover:bg-neutral-100 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white"
+                >
+                  <Plus className="h-[18px] w-[18px]" />
+                </button>
+              )}
             </div>
           </header>
 
           <main className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-            {isEmptyState ? (
+            {activeView === 'settings' ? (
+              <SettingsPage
+                settings={settings}
+                enabledSkillCount={enabledSkills.length}
+                totalSkillCount={skills.length}
+                onUpdateSettings={(patch) => setSettings((prev) => ({ ...prev, ...patch }))}
+                onOpenSkills={() => setActiveView('skills')}
+                onExportData={handleExportAllData}
+                onResetDemoData={() => {
+                  setProjects(createSeedProjects());
+                  setThreads(createSeedThreads());
+                  setActiveThreadId(null);
+                  setActiveProjectId(null);
+                  setActiveArtifactId(null);
+                  setActiveView('chat');
+                  notify('Example projects & chats restored');
+                }}
+                onClearAllThreads={() => {
+                  setThreads([]);
+                  setActiveThreadId(null);
+                  setActiveArtifactId(null);
+                  setActiveView('chat');
+                  notify('All chats cleared');
+                }}
+              />
+            ) : activeView === 'skills' ? (
+              <SkillsPage
+                skills={skills}
+                onToggleSkill={handleToggleSkill}
+                onSaveSkill={handleSaveSkill}
+                onDeleteSkill={handleDeleteSkill}
+                onResetDefaultSkills={handleResetDefaultSkills}
+                onNotify={notify}
+              />
+            ) : isEmptyState ? (
               /* Clean Centered ChatGPT-Style Welcome Viewport */
               <div className="flex flex-1 flex-col items-center justify-center overflow-y-auto px-4 py-10 sm:px-6">
                 <div className="w-full max-w-[740px] space-y-7">
@@ -1298,7 +1367,7 @@ export default function App() {
                     }
                     skills={skills}
                     onToggleSkill={handleToggleSkill}
-                    onOpenSkills={() => setSkillsModalOpen(true)}
+                    onOpenSkills={() => setActiveView('skills')}
                     isBusy={isBusy}
                     onSubmit={handleSubmit}
                     onStop={() => abortRef.current?.abort()}
@@ -1413,7 +1482,7 @@ export default function App() {
                     }
                     skills={skills}
                     onToggleSkill={handleToggleSkill}
-                    onOpenSkills={() => setSkillsModalOpen(true)}
+                    onOpenSkills={() => setActiveView('skills')}
                     isBusy={isBusy}
                     onSubmit={handleSubmit}
                     onStop={() => abortRef.current?.abort()}
@@ -1427,7 +1496,7 @@ export default function App() {
         </div>
 
         {/* Full-Height Drag-to-Resize Studio Divider (Desktop lg+) */}
-        {activeArtifact && (
+        {showStudioPanel && (
           <div
             role="separator"
             tabIndex={0}
@@ -1460,7 +1529,7 @@ export default function App() {
         )}
 
         {/* Full-Height Interactive Studio Right Panel (Image, PPT, HTML, Docs + Annotations) */}
-        {activeArtifact && (
+        {showStudioPanel && activeArtifact && (
           <StudioPanel
             artifact={activeArtifact}
             widthPercent={studioWidthPercent}
@@ -1504,43 +1573,6 @@ export default function App() {
           {toastMessage}
         </div>
       )}
-
-      {/* Minimal Settings Modal */}
-      <SettingsModal
-        open={settingsOpen}
-        settings={settings}
-        onUpdateSettings={(patch) => setSettings((prev) => ({ ...prev, ...patch }))}
-        onExportData={handleExportAllData}
-        onResetDemoData={() => {
-          setProjects(createSeedProjects());
-          setThreads(createSeedThreads());
-          setActiveThreadId(null);
-          setActiveProjectId(null);
-          setActiveArtifactId(null);
-          setSettingsOpen(false);
-          notify('Example projects & chats restored');
-        }}
-        onClearAllThreads={() => {
-          setThreads([]);
-          setActiveThreadId(null);
-          setActiveArtifactId(null);
-          setSettingsOpen(false);
-          notify('All chats cleared');
-        }}
-        onClose={() => setSettingsOpen(false)}
-      />
-
-      {/* Skills Library Modal */}
-      <SkillsModal
-        open={skillsModalOpen}
-        skills={skills}
-        onToggleSkill={handleToggleSkill}
-        onSaveSkill={handleSaveSkill}
-        onDeleteSkill={handleDeleteSkill}
-        onResetDefaultSkills={handleResetDefaultSkills}
-        onNotify={notify}
-        onClose={() => setSkillsModalOpen(false)}
-      />
     </div>
   );
 }

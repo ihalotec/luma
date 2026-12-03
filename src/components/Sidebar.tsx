@@ -19,7 +19,14 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { ChatThread, ProjectColor, ProjectFolder, SidebarMode, ToolMode } from '../types/chat';
+import type {
+  ChatThread,
+  ProjectColor,
+  ProjectFolder,
+  SidebarMode,
+  ToolMode,
+  WorkspaceView,
+} from '../types/chat';
 import {
   filterThreads,
   groupThreadsByRecency,
@@ -31,6 +38,7 @@ interface SidebarProps {
   mode: SidebarMode;
   onCycleMode: () => void;
   onSetMode: (mode: SidebarMode) => void;
+  activeView?: WorkspaceView;
   projects: ProjectFolder[];
   activeProjectId: string | null;
   threads: ChatThread[];
@@ -65,6 +73,7 @@ export function Sidebar({
   mode,
   onCycleMode,
   onSetMode,
+  activeView = 'chat',
   projects,
   activeProjectId,
   threads,
@@ -178,7 +187,7 @@ export function Sidebar({
   };
 
   const renderThreadRow = (thread: ChatThread, nested = false) => {
-    const isActive = thread.id === activeThreadId;
+    const isActive = activeView === 'chat' && thread.id === activeThreadId;
     const isEditing = editingId === thread.id;
     const isMoveOpen = moveMenuThreadId === thread.id;
 
@@ -538,7 +547,7 @@ export function Sidebar({
                 const isExpanded = searchQuery ? projectThreads.length > 0 : (expandedProjects[project.id] ?? true);
                 const isEditingProj = editingProjectId === project.id;
                 const isDragOver = dragOverTarget === project.id;
-                const isProjectActive = activeProjectId === project.id && !activeThreadId;
+                const isProjectActive = activeView === 'chat' && activeProjectId === project.id && !activeThreadId;
                 const colorStyle = PROJECT_COLOR_STYLES[project.color] ?? PROJECT_COLOR_STYLES.teal;
 
                 return (
@@ -749,14 +758,19 @@ export function Sidebar({
             type="button"
             onClick={onOpenSkills}
             aria-label="Open skills library"
-            className="mb-1 flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium text-neutral-700 transition-colors hover:bg-neutral-200/70 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-300 dark:hover:bg-neutral-800 dark:hover:text-white"
+            aria-current={activeView === 'skills' ? 'page' : undefined}
+            className={`mb-1 flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 ${
+              activeView === 'skills'
+                ? 'bg-neutral-200/85 text-neutral-950 dark:bg-neutral-800 dark:text-white'
+                : 'text-neutral-700 hover:bg-neutral-200/70 hover:text-neutral-950 dark:text-neutral-300 dark:hover:bg-neutral-800 dark:hover:text-white'
+            }`}
           >
             <span className="flex items-center gap-2">
               <Sparkles className="h-4 w-4 text-teal-700 dark:text-teal-400" />
               <span>Skills</span>
             </span>
             {enabledSkillCount > 0 && (
-              <span className="rounded-md bg-neutral-200/80 px-1.5 py-0.5 font-mono text-[10px] text-neutral-700 tabular-nums dark:bg-neutral-800 dark:text-neutral-300">
+              <span className="font-mono text-[11px] text-neutral-500 tabular-nums dark:text-neutral-400">
                 {enabledSkillCount}
               </span>
             )}
@@ -768,7 +782,7 @@ export function Sidebar({
             type="button"
             onClick={onToggleTheme}
             aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
-            className="flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-neutral-700 transition-colors hover:bg-neutral-200/70 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-300 dark:hover:bg-neutral-800 dark:hover:text-white"
+            className="flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium whitespace-nowrap text-neutral-700 transition-colors hover:bg-neutral-200/70 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-300 dark:hover:bg-neutral-800 dark:hover:text-white"
           >
             {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             <span>{theme === 'dark' ? 'Light mode' : 'Dark mode'}</span>
@@ -778,7 +792,12 @@ export function Sidebar({
             type="button"
             onClick={onOpenSettings}
             aria-label="Open workspace settings"
-            className="flex items-center gap-1.5 rounded-lg px-2.5 py-2 text-xs font-medium text-neutral-700 transition-colors hover:bg-neutral-200/70 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-300 dark:hover:bg-neutral-800 dark:hover:text-white"
+            aria-current={activeView === 'settings' ? 'page' : undefined}
+            className={`flex items-center gap-1.5 rounded-lg px-2.5 py-2 text-xs font-medium whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 ${
+              activeView === 'settings'
+                ? 'bg-neutral-200/85 text-neutral-950 dark:bg-neutral-800 dark:text-white'
+                : 'text-neutral-700 hover:bg-neutral-200/70 hover:text-neutral-950 dark:text-neutral-300 dark:hover:bg-neutral-800 dark:hover:text-white'
+            }`}
           >
             <Settings className="h-4 w-4" />
             <span>Settings</span>
@@ -841,8 +860,13 @@ export function Sidebar({
             type="button"
             onClick={onOpenSkills}
             aria-label={`Open skills library (${enabledSkillCount} active)`}
+            aria-current={activeView === 'skills' ? 'page' : undefined}
             title={`Skills (${enabledSkillCount} active)`}
-            className="relative flex h-9 w-9 items-center justify-center rounded-xl text-neutral-500 transition-colors hover:bg-neutral-200/75 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white"
+            className={`relative flex h-9 w-9 items-center justify-center rounded-xl transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 ${
+              activeView === 'skills'
+                ? 'bg-neutral-200/90 text-teal-700 dark:bg-neutral-800 dark:text-teal-400'
+                : 'text-neutral-500 hover:bg-neutral-200/75 hover:text-neutral-950 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white'
+            }`}
           >
             <Sparkles className="h-[17px] w-[17px]" />
             {enabledSkillCount > 0 && (
@@ -865,8 +889,13 @@ export function Sidebar({
           type="button"
           onClick={onOpenSettings}
           aria-label="Open workspace settings"
+          aria-current={activeView === 'settings' ? 'page' : undefined}
           title="Settings"
-          className="flex h-9 w-9 items-center justify-center rounded-xl text-neutral-500 transition-colors hover:bg-neutral-200/75 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white"
+          className={`flex h-9 w-9 items-center justify-center rounded-xl transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 ${
+            activeView === 'settings'
+              ? 'bg-neutral-200/90 text-neutral-950 dark:bg-neutral-800 dark:text-white'
+              : 'text-neutral-500 hover:bg-neutral-200/75 hover:text-neutral-950 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white'
+          }`}
         >
           <Settings className="h-[17px] w-[17px]" />
         </button>

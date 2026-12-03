@@ -10,6 +10,8 @@ export type SlideLayout = 'title' | 'bullets' | 'two-column' | 'metrics' | 'quot
 
 export type SidebarMode = 'expanded' | 'mini' | 'hidden';
 
+export type WorkspaceView = 'chat' | 'skills' | 'settings';
+
 export type ProjectColor = 'teal' | 'amber' | 'slate' | 'rose' | 'indigo';
 
 export interface ProjectFolder {
