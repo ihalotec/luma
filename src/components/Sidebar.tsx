@@ -14,6 +14,7 @@ import {
   Plus,
   Search,
   Settings,
+  Sparkles,
   Sun,
   Trash2,
   X,
@@ -44,6 +45,8 @@ interface SidebarProps {
   onRenameProject: (projectId: string, nextName: string) => void;
   onDeleteProject: (projectId: string) => void;
   onMoveThreadToProject: (threadId: string, projectId: string | null) => void;
+  enabledSkillCount?: number;
+  onOpenSkills?: () => void;
   onToggleTheme: () => void;
   onOpenSettings: () => void;
 }
@@ -76,6 +79,8 @@ export function Sidebar({
   onRenameProject,
   onDeleteProject,
   onMoveThreadToProject,
+  enabledSkillCount = 0,
+  onOpenSkills,
   onToggleTheme,
   onOpenSettings,
 }: SidebarProps) {
@@ -738,26 +743,47 @@ export function Sidebar({
       </div>
 
       {/* Minimal Bottom Footer */}
-      <div className="flex items-center justify-between gap-2 border-t border-neutral-200/80 px-3 py-2.5 dark:border-neutral-800">
-        <button
-          type="button"
-          onClick={onToggleTheme}
-          aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
-          className="flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-neutral-700 transition-colors hover:bg-neutral-200/70 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-300 dark:hover:bg-neutral-800 dark:hover:text-white"
-        >
-          {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-          <span>{theme === 'dark' ? 'Light mode' : 'Dark mode'}</span>
-        </button>
+      <div className="border-t border-neutral-200/80 px-3 py-2 dark:border-neutral-800">
+        {onOpenSkills && (
+          <button
+            type="button"
+            onClick={onOpenSkills}
+            aria-label="Open skills library"
+            className="mb-1 flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium text-neutral-700 transition-colors hover:bg-neutral-200/70 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-300 dark:hover:bg-neutral-800 dark:hover:text-white"
+          >
+            <span className="flex items-center gap-2">
+              <Sparkles className="h-4 w-4 text-teal-700 dark:text-teal-400" />
+              <span>Skills</span>
+            </span>
+            {enabledSkillCount > 0 && (
+              <span className="rounded-md bg-neutral-200/80 px-1.5 py-0.5 font-mono text-[10px] text-neutral-700 tabular-nums dark:bg-neutral-800 dark:text-neutral-300">
+                {enabledSkillCount}
+              </span>
+            )}
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={onOpenSettings}
-          aria-label="Open workspace settings"
-          className="flex items-center gap-1.5 rounded-lg px-2.5 py-2 text-xs font-medium text-neutral-700 transition-colors hover:bg-neutral-200/70 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-300 dark:hover:bg-neutral-800 dark:hover:text-white"
-        >
-          <Settings className="h-4 w-4" />
-          <span>Settings</span>
-        </button>
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={onToggleTheme}
+            aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+            className="flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-neutral-700 transition-colors hover:bg-neutral-200/70 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-300 dark:hover:bg-neutral-800 dark:hover:text-white"
+          >
+            {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            <span>{theme === 'dark' ? 'Light mode' : 'Dark mode'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            aria-label="Open workspace settings"
+            className="flex items-center gap-1.5 rounded-lg px-2.5 py-2 text-xs font-medium text-neutral-700 transition-colors hover:bg-neutral-200/70 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-300 dark:hover:bg-neutral-800 dark:hover:text-white"
+          >
+            <Settings className="h-4 w-4" />
+            <span>Settings</span>
+          </button>
+        </div>
       </div>
     </aside>
   );
@@ -810,6 +836,21 @@ export function Sidebar({
       </div>
 
       <div className="flex flex-col items-center gap-1">
+        {onOpenSkills && (
+          <button
+            type="button"
+            onClick={onOpenSkills}
+            aria-label={`Open skills library (${enabledSkillCount} active)`}
+            title={`Skills (${enabledSkillCount} active)`}
+            className="relative flex h-9 w-9 items-center justify-center rounded-xl text-neutral-500 transition-colors hover:bg-neutral-200/75 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white"
+          >
+            <Sparkles className="h-[17px] w-[17px]" />
+            {enabledSkillCount > 0 && (
+              <span className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-teal-600 dark:bg-teal-400" />
+            )}
+          </button>
+        )}
+
         <button
           type="button"
           onClick={onToggleTheme}

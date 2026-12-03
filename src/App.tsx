@@ -20,17 +20,21 @@ import type {
   ProjectColor,
   ProjectFolder,
   SidebarMode,
+  SkillCategory,
   StudioArtifact,
   ToolMode,
   UserSettings,
   VisualArtifact,
+  WorkspaceSkill,
 } from './types/chat';
 import {
   formatArtifactCommentsForChat,
   generateThreadTitle,
   getNextSidebarMode,
+  slugifySkillName,
 } from './utils/chatLogic';
 import {
+  createDefaultSkills,
   createLongSampleThread,
   createSeedProjects,
   createSeedThreads,
@@ -50,11 +54,13 @@ import { MessageList } from './components/MessageList';
 import { MessageDotNav } from './components/MessageDotNav';
 import { StudioPanel } from './components/StudioPanel';
 import { SettingsModal } from './components/SettingsModal';
+import { SkillsModal } from './components/SkillsModal';
 import { LumaMark } from './components/LumaMark';
 
 const STORAGE_THREADS_KEY = 'luma_workspace_threads_v2';
 const STORAGE_PROJECTS_KEY = 'luma_workspace_projects_v1';
 const STORAGE_SETTINGS_KEY = 'luma_workspace_settings_v1';
+const STORAGE_SKILLS_KEY = 'luma_workspace_skills_v1';
 const STORAGE_STUDIO_WIDTH_KEY = 'luma_studio_width_v1';
 const STORAGE_SIDEBAR_MODE_KEY = 'luma_sidebar_mode_v1';
 const STORAGE_LONG_CHAT_SEEDED_KEY = 'luma_long_chat_seeded_v2';
@@ -129,6 +135,18 @@ function loadInitialSettings(): UserSettings {
   }
 }
 
+function loadInitialSkills(): WorkspaceSkill[] {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_SKILLS_KEY);
+    if (!raw) return createDefaultSkills();
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+  } catch {
+    // Ignore corrupt storage
+  }
+  return createDefaultSkills();
+}
+
 function loadInitialStudioWidth(): number {
   try {
     const raw = Number(window.localStorage.getItem(STORAGE_STUDIO_WIDTH_KEY));
@@ -184,6 +202,7 @@ export default function App() {
   const [projects, setProjects] = useState<ProjectFolder[]>(loadInitialProjects);
   const [threads, setThreads] = useState<ChatThread[]>(loadInitialThreads);
   const [settings, setSettings] = useState<UserSettings>(loadInitialSettings);
+  const [skills, setSkills] = useState<WorkspaceSkill[]>(loadInitialSkills);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(() =>
     threads.some((t) => t.id === LONG_SAMPLE_THREAD_ID) ? LONG_SAMPLE_THREAD_ID : null
   );
@@ -193,6 +212,7 @@ export default function App() {
 
   const [sidebarMode, setSidebarMode] = useState<SidebarMode>(loadInitialSidebarMode);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [skillsModalOpen, setSkillsModalOpen] = useState(false);
 
   const [composerValue, setComposerValue] = useState('');
   const [toolMode, setToolMode] = useState<ToolMode>('chat');
@@ -287,7 +307,7 @@ export default function App() {
     setSidebarMode((prev) => getNextSidebarMode(prev));
   }, []);
 
-  // Persist settings & studio width
+  // Persist settings, skills & studio width
   useEffect(() => {
     try {
       window.localStorage.setItem(STORAGE_SETTINGS_KEY, JSON.stringify(settings));
@@ -298,11 +318,21 @@ export default function App() {
 
   useEffect(() => {
     try {
+      window.localStorage.setItem(STORAGE_SKILLS_KEY, JSON.stringify(skills));
+    } catch {
+      // Ignore storage error
+    }
+  }, [skills]);
+
+  useEffect(() => {
+    try {
       window.localStorage.setItem(STORAGE_STUDIO_WIDTH_KEY, String(Math.round(studioWidthPercent)));
     } catch {
       // Ignore storage error
     }
   }, [studioWidthPercent]);
+
+  const enabledSkills = useMemo(() => skills.filter((s) => s.enabled), [skills]);
 
   const activeThread = useMemo(
     () => (isTemporaryMode ? null : threads.find((t) => t.id === activeThreadId) ?? null),
@@ -531,6 +561,11 @@ export default function App() {
             reasoningMode: settings.reasoningMode,
             responseTone: settings.responseTone,
             customInstructions: settings.customInstructions,
+            activeSkills: enabledSkills.map((s) => ({
+              name: s.name,
+              slug: s.slug,
+              instructions: s.instructions,
+            })),
             useWebSearch: true,
             signal: controller.signal,
             onThoughtDelta: (thoughtChunk) => {
@@ -589,6 +624,7 @@ export default function App() {
       }
     },
     [
+      enabledSkills,
       settings.customInstructions,
       settings.reasoningMode,
       settings.responseTone,
@@ -976,8 +1012,87 @@ export default function App() {
     }
   };
 
+  const handleToggleSkill = useCallback(
+    (skillId: string) => {
+      setSkills((prev) =>
+        prev.map((s) => {
+          if (s.id !== skillId) return s;
+          const nextEnabled = !s.enabled;
+          notify(`${s.name} ${nextEnabled ? 'enabled' : 'disabled'}`);
+          return { ...s, enabled: nextEnabled, updatedAt: Date.now() };
+        })
+      );
+    },
+    [notify]
+  );
+
+  const handleSaveSkill = useCallback(
+    (draft: {
+      id?: string;
+      name: string;
+      description: string;
+      category: SkillCategory;
+      instructions: string;
+      enabled: boolean;
+    }) => {
+      const slug = slugifySkillName(draft.name);
+      const now = Date.now();
+      if (draft.id) {
+        setSkills((prev) =>
+          prev.map((s) =>
+            s.id === draft.id
+              ? {
+                  ...s,
+                  name: draft.name,
+                  slug,
+                  description: draft.description,
+                  category: draft.category,
+                  instructions: draft.instructions,
+                  enabled: draft.enabled,
+                  updatedAt: now,
+                }
+              : s
+          )
+        );
+        notify(`Updated "${draft.name}"`);
+      } else {
+        const created: WorkspaceSkill = {
+          id: `skill-${now}-${Math.random().toString(36).slice(2, 6)}`,
+          name: draft.name,
+          slug,
+          description: draft.description,
+          category: draft.category,
+          instructions: draft.instructions,
+          enabled: draft.enabled,
+          builtIn: false,
+          updatedAt: now,
+        };
+        setSkills((prev) => [created, ...prev]);
+        notify(`Created skill "${draft.name}"`);
+      }
+    },
+    [notify]
+  );
+
+  const handleDeleteSkill = useCallback(
+    (skillId: string) => {
+      setSkills((prev) => prev.filter((s) => s.id !== skillId));
+      notify('Custom skill deleted');
+    },
+    [notify]
+  );
+
+  const handleResetDefaultSkills = useCallback(() => {
+    const defaults = createDefaultSkills();
+    setSkills((prev) => {
+      const customSkills = prev.filter((s) => !s.builtIn);
+      return [...defaults, ...customSkills];
+    });
+    notify('Built-in skills restored');
+  }, [notify]);
+
   const handleExportAllData = () => {
-    const blob = new Blob([JSON.stringify({ projects, threads, settings }, null, 2)], {
+    const blob = new Blob([JSON.stringify({ projects, threads, settings, skills }, null, 2)], {
       type: 'application/json',
     });
     const url = URL.createObjectURL(blob);
@@ -1059,6 +1174,8 @@ export default function App() {
         onRenameProject={handleRenameProject}
         onDeleteProject={handleDeleteProject}
         onMoveThreadToProject={handleMoveThreadToProject}
+        enabledSkillCount={enabledSkills.length}
+        onOpenSkills={() => setSkillsModalOpen(true)}
         onToggleTheme={() =>
           setSettings((prev) => ({
             ...prev,
@@ -1179,6 +1296,9 @@ export default function App() {
                     onRemoveAttachment={(id) =>
                       setAttachments((prev) => prev.filter((a) => a.id !== id))
                     }
+                    skills={skills}
+                    onToggleSkill={handleToggleSkill}
+                    onOpenSkills={() => setSkillsModalOpen(true)}
                     isBusy={isBusy}
                     onSubmit={handleSubmit}
                     onStop={() => abortRef.current?.abort()}
@@ -1291,6 +1411,9 @@ export default function App() {
                     onRemoveAttachment={(id) =>
                       setAttachments((prev) => prev.filter((a) => a.id !== id))
                     }
+                    skills={skills}
+                    onToggleSkill={handleToggleSkill}
+                    onOpenSkills={() => setSkillsModalOpen(true)}
                     isBusy={isBusy}
                     onSubmit={handleSubmit}
                     onStop={() => abortRef.current?.abort()}
@@ -1405,6 +1528,18 @@ export default function App() {
           notify('All chats cleared');
         }}
         onClose={() => setSettingsOpen(false)}
+      />
+
+      {/* Skills Library Modal */}
+      <SkillsModal
+        open={skillsModalOpen}
+        skills={skills}
+        onToggleSkill={handleToggleSkill}
+        onSaveSkill={handleSaveSkill}
+        onDeleteSkill={handleDeleteSkill}
+        onResetDefaultSkills={handleResetDefaultSkills}
+        onNotify={notify}
+        onClose={() => setSkillsModalOpen(false)}
       />
     </div>
   );

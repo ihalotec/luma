@@ -6,12 +6,15 @@ import {
   filterThreads,
   formatArtifactCommentsForChat,
   formatFileSize,
+  formatSkillMarkdown,
   generateThreadTitle,
   getNextSidebarMode,
   groupThreadsByRecency,
   matchPromptTemplates,
+  parseSkillMarkdown,
   partitionThreadsByProject,
   reorderSlides,
+  slugifySkillName,
   validateFileForAttachment,
 } from './chatLogic';
 import { createLongSampleThread } from './seedData';
@@ -231,3 +234,43 @@ test('createLongSampleThread provides a rich multi-turn conversation for vertica
   assert.ok(turns.length >= 10);
   assert.equal(longThread.messages.length, turns.length * 2);
 });
+
+test('slugifySkillName normalizes names cleanly into URL/command slugs', () => {
+  assert.equal(slugifySkillName('Architecture & Diagrams!'), 'architecture-diagrams');
+  assert.equal(slugifySkillName('   '), 'custom-skill');
+});
+
+test('parseSkillMarkdown parses YAML frontmatter and falls back to H1 heading cleanly', () => {
+  const withFrontmatter = `---
+name: api-contract-auditor
+description: "Audit REST and RPC payloads"
+---
+
+# API Contract Auditor
+
+Check pagination, error envelopes, and auth checks.`;
+  const parsed = parseSkillMarkdown(withFrontmatter, 'fallback.md');
+  assert.equal(parsed.name, 'api-contract-auditor');
+  assert.equal(parsed.slug, 'api-contract-auditor');
+  assert.equal(parsed.description, 'Audit REST and RPC payloads');
+  assert.match(parsed.instructions, /Check pagination, error envelopes/);
+
+  const headingOnly = `# Release Checklist\n\nVerify migrations and rollback notes before shipping.`;
+  const parsedFallback = parseSkillMarkdown(headingOnly, 'release.md');
+  assert.equal(parsedFallback.name, 'Release Checklist');
+  assert.equal(parsedFallback.slug, 'release-checklist');
+  assert.match(parsedFallback.description, /Verify migrations/);
+});
+
+test('formatSkillMarkdown generates portable SKILL.md frontmatter', () => {
+  const md = formatSkillMarkdown({
+    name: 'SQL Reviewer',
+    slug: 'sql-reviewer',
+    description: 'Check indexes and "unsafe" queries',
+    instructions: 'Inspect query plans and parameterized bindings.',
+  });
+  assert.match(md, /^---\nname: sql-reviewer\ndescription: "Check indexes and 'unsafe' queries"\n---/);
+  assert.match(md, /# SQL Reviewer/);
+  assert.match(md, /Inspect query plans/);
+});
+

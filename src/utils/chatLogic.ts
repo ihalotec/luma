@@ -426,11 +426,13 @@ export function parseSkillMarkdown(
   }
 
   if (!description) {
-    const firstLine = body
+    const lines = body
       .split('\n')
-      .map((l) => l.replace(/^#+\s*/, '').trim())
-      .find((l) => l.length > 0);
-    description = firstLine ? firstLine.slice(0, 140) : 'Custom markdown skill instructions.';
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0 && !l.startsWith('```'));
+    const bodyLine = lines.find((l) => !/^#+\s/.test(l)) ?? lines[0];
+    const cleanLine = bodyLine ? bodyLine.replace(/^#+\s*/, '').trim() : '';
+    description = cleanLine ? cleanLine.slice(0, 140) : 'Custom markdown skill instructions.';
   }
 
   return {

@@ -13,6 +13,7 @@ import {
   Plus,
   Presentation,
   Slash,
+  Sparkles,
   Square,
   X,
 } from 'lucide-react';
@@ -22,6 +23,7 @@ import type {
   ReasoningMode,
   ResponseTone,
   ToolMode,
+  WorkspaceSkill,
 } from '../types/chat';
 import {
   formatFileSize,
@@ -47,6 +49,9 @@ interface ChatComposerProps {
   attachments: Attachment[];
   onAddAttachments: (next: Attachment[]) => void;
   onRemoveAttachment: (id: string) => void;
+  skills?: WorkspaceSkill[];
+  onToggleSkill?: (skillId: string) => void;
+  onOpenSkills?: () => void;
   isBusy: boolean;
   onSubmit: () => void;
   onStop: () => void;
@@ -192,6 +197,9 @@ export function ChatComposer({
   attachments,
   onAddAttachments,
   onRemoveAttachment,
+  skills = [],
+  onToggleSkill,
+  onOpenSkills,
   isBusy,
   onSubmit,
   onStop,
@@ -215,6 +223,7 @@ export function ChatComposer({
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [activeTemplateIdx, setActiveTemplateIdx] = useState(0);
 
+  const activeSkills = useMemo(() => skills.filter((s) => s.enabled), [skills]);
   const slashMatches = useMemo(() => matchPromptTemplates(value), [value]);
   const visibleTemplates = showTemplatesMenu ? PROMPT_TEMPLATES : slashMatches;
   const isPopoverOpen = visibleTemplates.length > 0;
@@ -624,6 +633,68 @@ export function ChatComposer({
 
                   <div className="my-1.5 h-px bg-neutral-100 dark:bg-neutral-700" />
 
+                  <div className="flex items-center justify-between px-2.5 pt-0.5 pb-1">
+                    <p className="text-[11px] font-medium text-neutral-400">
+                      Skills {activeSkills.length > 0 ? `(${activeSkills.length})` : ''}
+                    </p>
+                    {onOpenSkills && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPlusMenuOpen(false);
+                          onOpenSkills();
+                        }}
+                        className="text-[11px] font-medium text-teal-700 hover:underline dark:text-teal-400"
+                      >
+                        Manage
+                      </button>
+                    )}
+                  </div>
+                  {skills.slice(0, 4).map((skill) => (
+                    <button
+                      key={skill.id}
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={skill.enabled}
+                      onClick={() => {
+                        onToggleSkill?.(skill.id);
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-xs font-medium text-neutral-800 transition-colors hover:bg-neutral-100 dark:text-neutral-100 dark:hover:bg-neutral-700/70"
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <Sparkles
+                          className={`h-3.5 w-3.5 shrink-0 ${
+                            skill.enabled
+                              ? 'text-teal-700 dark:text-teal-400'
+                              : 'text-neutral-400'
+                          }`}
+                        />
+                        <span className="truncate">{skill.name}</span>
+                      </span>
+                      {skill.enabled && (
+                        <Check className="h-3.5 w-3.5 shrink-0 text-teal-700 dark:text-teal-400" />
+                      )}
+                    </button>
+                  ))}
+                  {onOpenSkills && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setPlusMenuOpen(false);
+                        onOpenSkills();
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-xs font-medium text-neutral-600 transition-colors hover:bg-neutral-100 hover:text-neutral-900 dark:text-neutral-300 dark:hover:bg-neutral-700/70 dark:hover:text-white"
+                    >
+                      <span>Manage skills library...</span>
+                      <span className="font-mono text-[10px] text-neutral-400">
+                        {skills.length}
+                      </span>
+                    </button>
+                  )}
+
+                  <div className="my-1.5 h-px bg-neutral-100 dark:bg-neutral-700" />
+
                   <button
                     type="button"
                     role="menuitem"
@@ -660,6 +731,22 @@ export function ChatComposer({
                   <X className="h-3 w-3" />
                 </button>
               </div>
+            )}
+
+            {/* Active Skills Button (quiet clickable status opening Skills Library) */}
+            {activeSkills.length > 0 && onOpenSkills && (
+              <button
+                type="button"
+                onClick={onOpenSkills}
+                aria-label={`Manage ${activeSkills.length} active ${activeSkills.length === 1 ? 'skill' : 'skills'}`}
+                title={activeSkills.map((s) => s.name).join(', ')}
+                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-neutral-200/90 bg-neutral-50/80 px-2 text-xs font-medium text-neutral-600 transition-colors hover:border-neutral-300 hover:text-neutral-950 dark:border-neutral-700 dark:bg-[#242424] dark:text-neutral-300 dark:hover:border-neutral-600 dark:hover:text-white"
+              >
+                <Sparkles className="h-3.5 w-3.5 text-teal-700 dark:text-teal-400" />
+                <span className="whitespace-nowrap">
+                  {activeSkills.length} {activeSkills.length === 1 ? 'skill' : 'skills'}
+                </span>
+              </button>
             )}
 
             {/* Contextual inline option for PPT or Image */}
