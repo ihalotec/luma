@@ -5,6 +5,7 @@ import type {
   HtmlArtifact,
   ReasoningMode,
   ResponseTone,
+  SearchReference,
   SlideDeckArtifact,
   SlideItem,
   SlideThemeId,
@@ -16,8 +17,13 @@ interface StreamChatParams {
   reasoningMode: ReasoningMode;
   responseTone: ResponseTone;
   customInstructions: string;
+  useWebSearch?: boolean;
   signal?: AbortSignal;
   onDelta: (chunk: string) => void;
+  onThoughtDelta?: (chunk: string) => void;
+  onThinkingDuration?: (durationMs: number) => void;
+  onSearchQueries?: (queries: string[]) => void;
+  onReferences?: (references: SearchReference[]) => void;
 }
 
 function serializeAttachments(attachments?: Attachment[]) {
@@ -35,8 +41,13 @@ export async function streamChatCompletion({
   reasoningMode,
   responseTone,
   customInstructions,
+  useWebSearch = true,
   signal,
   onDelta,
+  onThoughtDelta,
+  onThinkingDuration,
+  onSearchQueries,
+  onReferences,
 }: StreamChatParams): Promise<string> {
   const response = await fetch('/api/chat/stream', {
     method: 'POST',
@@ -51,6 +62,7 @@ export async function streamChatCompletion({
       reasoningMode,
       responseTone,
       customInstructions,
+      useWebSearch,
     }),
   });
 
@@ -91,9 +103,29 @@ export async function streamChatCompletion({
       const jsonText = line.slice(6).trim();
       if (!jsonText) continue;
 
-      const parsed = JSON.parse(jsonText) as { delta?: string; done?: boolean; error?: string };
+      const parsed = JSON.parse(jsonText) as {
+        delta?: string;
+        thoughtDelta?: string;
+        thinkingDurationMs?: number;
+        searchQueries?: string[];
+        references?: SearchReference[];
+        done?: boolean;
+        error?: string;
+      };
       if (parsed.error) {
         throw new Error(parsed.error);
+      }
+      if (parsed.thoughtDelta) {
+        onThoughtDelta?.(parsed.thoughtDelta);
+      }
+      if (typeof parsed.thinkingDurationMs === 'number') {
+        onThinkingDuration?.(parsed.thinkingDurationMs);
+      }
+      if (Array.isArray(parsed.searchQueries)) {
+        onSearchQueries?.(parsed.searchQueries);
+      }
+      if (Array.isArray(parsed.references)) {
+        onReferences?.(parsed.references);
       }
       if (parsed.delta) {
         fullText += parsed.delta;

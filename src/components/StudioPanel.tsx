@@ -167,7 +167,7 @@ export function StudioPanel({
               : 'Image Studio'
       }
       style={widthPercent ? { ['--studio-w' as string]: `${widthPercent}%` } : undefined}
-      className="fixed inset-0 z-30 flex h-full w-full flex-col border-l border-neutral-200 bg-white lg:static lg:z-auto lg:w-[var(--studio-w,52%)] lg:shrink-0 dark:border-neutral-800 dark:bg-[#1C1C1C]"
+      className="fixed inset-0 z-30 flex h-full w-full flex-col border-l border-neutral-200/80 bg-white lg:static lg:z-auto lg:h-full lg:w-[var(--studio-w,52%)] lg:shrink-0 lg:border-l-0 dark:border-neutral-800 dark:bg-[#1C1C1C]"
     >
       {artifact.type === 'document' && (
         <DocumentStudioView
@@ -358,9 +358,9 @@ function DocumentStudioView({
 
   return (
     <>
-      {/* Studio Top Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-neutral-200 px-4 py-3 dark:border-neutral-800">
-        <div className="flex items-center gap-1 rounded-lg bg-neutral-100 p-1 dark:bg-neutral-800">
+      {/* Studio Top Bar — custom artifact actions & close always pinned top-right */}
+      <div className="flex h-14 shrink-0 flex-nowrap items-center justify-between gap-2 border-b border-neutral-200/70 px-4 dark:border-neutral-800/80">
+        <div className="flex shrink-0 items-center gap-1 rounded-lg bg-neutral-100 p-1 dark:bg-neutral-800">
           <button
             type="button"
             onClick={() => setMode('preview')}
@@ -389,12 +389,13 @@ function DocumentStudioView({
           </button>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="ml-auto flex shrink-0 items-center gap-1.5">
           <button
             type="button"
             onClick={onToggleAnnotate}
             aria-pressed={annotating}
             aria-label="Add comment to document"
+            title="Comment"
             className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
               annotating
                 ? 'border-teal-700 bg-teal-50 text-teal-800 dark:border-teal-400 dark:bg-teal-950/50 dark:text-teal-300'
@@ -402,21 +403,23 @@ function DocumentStudioView({
             }`}
           >
             <MessageSquarePlus className="h-3.5 w-3.5" />
-            <span>Comment</span>
+            <span className="hidden sm:inline">Comment</span>
           </button>
           <button
             type="button"
             onClick={handleCopy}
             aria-label="Copy document markdown"
+            title="Copy"
             className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-200 px-2.5 py-1.5 text-xs font-medium whitespace-nowrap text-neutral-700 hover:bg-neutral-50 dark:border-neutral-700 dark:text-neutral-200 dark:hover:bg-neutral-800"
           >
             {copied ? <Check className="h-3.5 w-3.5 text-teal-700 dark:text-teal-400" /> : <Copy className="h-3.5 w-3.5" />}
-            <span>{copied ? 'Copied' : 'Copy'}</span>
+            <span className="hidden xl:inline">{copied ? 'Copied' : 'Copy'}</span>
           </button>
           <button
             type="button"
             onClick={() => exportDocumentToMarkdown(doc)}
             aria-label="Download Markdown file"
+            title="Download .md"
             className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-200 px-2.5 py-1.5 text-xs font-medium whitespace-nowrap text-neutral-700 hover:bg-neutral-50 dark:border-neutral-700 dark:text-neutral-200 dark:hover:bg-neutral-800"
           >
             <FileDown className="h-3.5 w-3.5" />
@@ -427,7 +430,7 @@ function DocumentStudioView({
             onClick={handleExportDocx}
             disabled={exporting}
             aria-label="Download Word document"
-            className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-900 px-3 py-1.5 text-xs font-medium whitespace-nowrap text-white hover:bg-neutral-700 disabled:opacity-60 dark:bg-white dark:text-neutral-950 dark:hover:bg-neutral-200"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-900 px-2.5 py-1.5 text-xs font-medium whitespace-nowrap text-white hover:bg-neutral-700 disabled:opacity-60 dark:bg-white dark:text-neutral-950 dark:hover:bg-neutral-200"
           >
             <Download className="h-3.5 w-3.5" />
             <span>{exporting ? 'Exporting...' : '.docx'}</span>
@@ -437,7 +440,7 @@ function DocumentStudioView({
             onClick={() => window.print()}
             aria-label="Print or save PDF"
             title="Print / Save PDF"
-            className="hidden h-8 w-8 items-center justify-center rounded-lg text-neutral-500 hover:bg-neutral-100 hover:text-neutral-900 sm:inline-flex dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white"
+            className="hidden h-8 w-8 items-center justify-center rounded-lg text-neutral-500 hover:bg-neutral-100 hover:text-neutral-900 xl:inline-flex dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white"
           >
             <Printer className="h-4 w-4" />
           </button>
@@ -445,7 +448,8 @@ function DocumentStudioView({
             type="button"
             onClick={onClose}
             aria-label="Close Document Studio"
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-neutral-500 hover:bg-neutral-100 hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white"
+            title="Close"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-neutral-500 hover:bg-neutral-100 hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white"
           >
             <X className="h-4 w-4" />
           </button>
@@ -680,23 +684,24 @@ function SlideDeckStudioView({
 
   return (
     <>
-      {/* Slides Header */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-neutral-200 px-4 py-3 dark:border-neutral-800">
-        <div className="min-w-0">
+      {/* Slides Header — custom artifact actions & close always pinned top-right */}
+      <div className="flex h-14 shrink-0 flex-nowrap items-center justify-between gap-2 border-b border-neutral-200/70 px-4 dark:border-neutral-800/80">
+        <div className="min-w-0 flex-1">
           <h2 className="truncate text-sm font-semibold text-neutral-900 dark:text-neutral-100">
             {deck.title}
           </h2>
-          <p className="font-mono text-[11px] text-neutral-500 tabular-nums dark:text-neutral-400">
-            Slide {safeIndex + 1} of {deck.slides.length} · 16:9 Widescreen
+          <p className="truncate font-mono text-[11px] text-neutral-500 tabular-nums dark:text-neutral-400">
+            Slide {safeIndex + 1} of {deck.slides.length} · 16:9
           </p>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="ml-auto flex shrink-0 items-center gap-1.5">
           <button
             type="button"
             onClick={onToggleAnnotate}
             aria-pressed={annotating}
             aria-label="Annotate slide with comments"
+            title="Annotate"
             className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
               annotating
                 ? 'border-teal-700 bg-teal-50 text-teal-800 dark:border-teal-400 dark:bg-teal-950/50 dark:text-teal-300'
@@ -704,13 +709,14 @@ function SlideDeckStudioView({
             }`}
           >
             <MessageSquarePlus className="h-3.5 w-3.5" />
-            <span>{annotating ? 'Annotating' : 'Annotate'}</span>
+            <span className="hidden sm:inline">{annotating ? 'Annotating' : 'Annotate'}</span>
           </button>
 
           <button
             type="button"
             onClick={() => setIsEditingSlide((prev) => !prev)}
             aria-pressed={isEditingSlide}
+            title="Edit slide"
             className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
               isEditingSlide
                 ? 'border-teal-700 bg-teal-50 text-teal-800 dark:border-teal-400 dark:bg-teal-950/50 dark:text-teal-300'
@@ -718,17 +724,18 @@ function SlideDeckStudioView({
             }`}
           >
             <Edit3 className="h-3.5 w-3.5" />
-            <span>{isEditingSlide ? 'Done' : 'Edit'}</span>
+            <span className="hidden xl:inline">{isEditingSlide ? 'Done' : 'Edit'}</span>
           </button>
 
           <button
             type="button"
             onClick={() => setIsPresenting(true)}
             aria-label="Present slide deck fullscreen"
+            title="Present"
             className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-200 px-2.5 py-1.5 text-xs font-medium whitespace-nowrap text-neutral-700 hover:bg-neutral-50 dark:border-neutral-700 dark:text-neutral-200 dark:hover:bg-neutral-800"
           >
             <Maximize2 className="h-3.5 w-3.5" />
-            <span>Present</span>
+            <span className="hidden xl:inline">Present</span>
           </button>
 
           <button
@@ -736,7 +743,7 @@ function SlideDeckStudioView({
             onClick={handleDownloadPptx}
             disabled={exporting}
             aria-label="Download PowerPoint presentation"
-            className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-900 px-3 py-1.5 text-xs font-medium whitespace-nowrap text-white hover:bg-neutral-700 disabled:opacity-60 dark:bg-white dark:text-neutral-950 dark:hover:bg-neutral-200"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-900 px-2.5 py-1.5 text-xs font-medium whitespace-nowrap text-white hover:bg-neutral-700 disabled:opacity-60 dark:bg-white dark:text-neutral-950 dark:hover:bg-neutral-200"
           >
             <Download className="h-3.5 w-3.5" />
             <span>{exporting ? 'Building...' : '.pptx'}</span>
@@ -746,7 +753,8 @@ function SlideDeckStudioView({
             type="button"
             onClick={onClose}
             aria-label="Close Slides Studio"
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-neutral-500 hover:bg-neutral-100 hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white"
+            title="Close"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-neutral-500 hover:bg-neutral-100 hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white"
           >
             <X className="h-4 w-4" />
           </button>
@@ -1301,22 +1309,23 @@ function VisualStudioView({
 
   return (
     <>
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-neutral-200 px-4 py-3 dark:border-neutral-800">
-        <div className="min-w-0">
+      <div className="flex h-14 shrink-0 flex-nowrap items-center justify-between gap-2 border-b border-neutral-200/70 px-4 dark:border-neutral-800/80">
+        <div className="min-w-0 flex-1">
           <h2 className="truncate text-sm font-semibold text-neutral-900 dark:text-neutral-100">
             {visual.title}
           </h2>
-          <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
+          <p className="truncate text-[11px] text-neutral-500 dark:text-neutral-400">
             {visual.style} · {visual.aspectRatio}
           </p>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="ml-auto flex shrink-0 items-center gap-1.5">
           <button
             type="button"
             onClick={onToggleAnnotate}
             aria-pressed={annotating}
             aria-label="Annotate image with comment pins"
+            title="Annotate"
             className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
               annotating
                 ? 'border-teal-700 bg-teal-50 text-teal-800 dark:border-teal-400 dark:bg-teal-950/50 dark:text-teal-300'
@@ -1324,7 +1333,7 @@ function VisualStudioView({
             }`}
           >
             <MessageSquarePlus className="h-3.5 w-3.5" />
-            <span>{annotating ? 'Annotating' : 'Annotate'}</span>
+            <span className="hidden sm:inline">{annotating ? 'Annotating' : 'Annotate'}</span>
           </button>
           <button
             type="button"
@@ -1343,7 +1352,7 @@ function VisualStudioView({
             onClick={handleDownloadPng}
             disabled={exportingPng}
             aria-label="Download high resolution PNG"
-            className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-900 px-3 py-1.5 text-xs font-medium whitespace-nowrap text-white hover:bg-neutral-700 disabled:opacity-60 dark:bg-white dark:text-neutral-950 dark:hover:bg-neutral-200"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-900 px-2.5 py-1.5 text-xs font-medium whitespace-nowrap text-white hover:bg-neutral-700 disabled:opacity-60 dark:bg-white dark:text-neutral-950 dark:hover:bg-neutral-200"
           >
             <Download className="h-3.5 w-3.5" />
             <span>{exportingPng ? 'Rendering...' : '.png'}</span>
@@ -1352,7 +1361,8 @@ function VisualStudioView({
             type="button"
             onClick={onClose}
             aria-label="Close Image Studio"
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-neutral-500 hover:bg-neutral-100 hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white"
+            title="Close"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-neutral-500 hover:bg-neutral-100 hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white"
           >
             <X className="h-4 w-4" />
           </button>
@@ -1521,8 +1531,8 @@ function HtmlStudioView({
 
   return (
     <>
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-neutral-200 px-4 py-3 dark:border-neutral-800">
-        <div className="flex items-center gap-2">
+      <div className="flex h-14 shrink-0 flex-nowrap items-center justify-between gap-2 border-b border-neutral-200/70 px-4 dark:border-neutral-800/80">
+        <div className="flex shrink-0 items-center gap-2">
           <div className="flex items-center gap-1 rounded-lg bg-neutral-100 p-1 dark:bg-neutral-800">
             <button
               type="button"
@@ -1553,7 +1563,7 @@ function HtmlStudioView({
           </div>
 
           {viewMode === 'preview' && (
-            <div className="hidden items-center gap-0.5 rounded-lg bg-neutral-100 p-1 sm:flex dark:bg-neutral-800">
+            <div className="hidden items-center gap-0.5 rounded-lg bg-neutral-100 p-1 xl:flex dark:bg-neutral-800">
               <button
                 type="button"
                 onClick={() => setViewport('desktop')}
@@ -1584,7 +1594,7 @@ function HtmlStudioView({
           )}
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="ml-auto flex shrink-0 items-center gap-1.5">
           <button
             type="button"
             onClick={() => {
@@ -1596,6 +1606,7 @@ function HtmlStudioView({
             }}
             aria-pressed={viewMode === 'preview' ? annotating : undefined}
             aria-label="Annotate HTML page"
+            title="Annotate"
             className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
               annotating && viewMode === 'preview'
                 ? 'border-teal-700 bg-teal-50 text-teal-800 dark:border-teal-400 dark:bg-teal-950/50 dark:text-teal-300'
@@ -1603,17 +1614,18 @@ function HtmlStudioView({
             }`}
           >
             <MessageSquarePlus className="h-3.5 w-3.5" />
-            <span>{annotating && viewMode === 'preview' ? 'Annotating' : 'Annotate'}</span>
+            <span className="hidden sm:inline">{annotating && viewMode === 'preview' ? 'Annotating' : 'Annotate'}</span>
           </button>
 
           <button
             type="button"
             onClick={handleCopy}
             aria-label="Copy HTML source"
+            title="Copy"
             className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-200 px-2.5 py-1.5 text-xs font-medium whitespace-nowrap text-neutral-700 hover:bg-neutral-50 dark:border-neutral-700 dark:text-neutral-200 dark:hover:bg-neutral-800"
           >
             {copied ? <Check className="h-3.5 w-3.5 text-teal-700 dark:text-teal-400" /> : <Copy className="h-3.5 w-3.5" />}
-            <span>{copied ? 'Copied' : 'Copy'}</span>
+            <span className="hidden xl:inline">{copied ? 'Copied' : 'Copy'}</span>
           </button>
 
           <button
@@ -1623,7 +1635,7 @@ function HtmlStudioView({
               onNotify?.('Downloaded .html');
             }}
             aria-label="Download HTML file"
-            className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-900 px-3 py-1.5 text-xs font-medium whitespace-nowrap text-white hover:bg-neutral-700 dark:bg-white dark:text-neutral-950 dark:hover:bg-neutral-200"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-900 px-2.5 py-1.5 text-xs font-medium whitespace-nowrap text-white hover:bg-neutral-700 dark:bg-white dark:text-neutral-950 dark:hover:bg-neutral-200"
           >
             <Download className="h-3.5 w-3.5" />
             <span>.html</span>
@@ -1633,7 +1645,8 @@ function HtmlStudioView({
             type="button"
             onClick={onClose}
             aria-label="Close HTML Studio"
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-neutral-500 hover:bg-neutral-100 hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white"
+            title="Close"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-neutral-500 hover:bg-neutral-100 hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white"
           >
             <X className="h-4 w-4" />
           </button>

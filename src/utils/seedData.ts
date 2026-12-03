@@ -43,35 +43,189 @@ export function createLongSampleThread(now: number = Date.now()): ChatThread {
         id: 'long-a1',
         role: 'assistant',
         toolMode: 'chat',
-        content: `For a connected home appliance launching at 10k–50k units, keep the ingestion path intentionally boring and observable:
+        thinkingDurationMs: 4200,
+        thinking: `1. Fleet scale is 10k–50k consumer IoT units, so ~833 writes/sec at 1-minute cadence — well below Kafka territory.\n2. Separate hot state (current PM2.5 + fan mode) from cold time-series history (30-day charts) so companion app opens stay sub-50ms.\n3. Compare MQTT + SSE against full bidirectional WebSockets: SSE simplifies mobile reconnects and load-balancer draining.\n4. Structure the rollout as a clean phased architecture diagram so firmware and backend teams share one mental model.`,
+        searchQueries: [
+          'IoT MQTT telemetry ingestion architecture PostgreSQL Redis',
+          'Server-Sent Events vs WebSockets companion app live updates',
+        ],
+        references: [
+          {
+            id: 'ref-a1-1',
+            index: 1,
+            title: 'MQTT over TLS 1.3 Best Practices for Connected Devices',
+            url: 'https://mqtt.org/mqtt-specification/',
+            domain: 'mqtt.org',
+            snippet: 'OASIS MQTT 5.0 specification covering QoS levels, keep-alive intervals, and mutual TLS session resumption.',
+          },
+          {
+            id: 'ref-a1-2',
+            index: 2,
+            title: 'PostgreSQL Table Partitioning for Time-Series Workloads',
+            url: 'https://www.postgresql.org/docs/current/ddl-partitioning.html',
+            domain: 'postgresql.org',
+            snippet: 'Declarative range partitioning enables fast drop-partition retention without vacuum bloat.',
+          },
+          {
+            id: 'ref-a1-3',
+            index: 3,
+            title: 'Using Server-Sent Events (SSE) — MDN Web Docs',
+            url: 'https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events',
+            domain: 'developer.mozilla.org',
+            snippet: 'Native browser reconnection, Last-Event-ID replay, and standard HTTP/2 multiplexing for live feeds.',
+          },
+          {
+            id: 'ref-a1-4',
+            index: 4,
+            title: 'Redis Time-Critical State Caching Patterns',
+            url: 'https://redis.io/docs/latest/develop/data-types/hashes/',
+            domain: 'redis.io',
+            snippet: 'Storing compact per-device telemetry snapshots in Redis Hashes for O(1) companion app reads.',
+          },
+        ],
+        content: `For a connected home appliance launching at 10k–50k units, keep the ingestion path intentionally boring and observable. Click any node in the architecture diagram below to inspect its exact responsibility:
 
-### Recommended 3-Layer Flow
+\`\`\`diagram
+{
+  "title": "Telemetry & live companion architecture",
+  "subtitle": "Click any component to inspect throughput, protocol, and ownership.",
+  "phases": [
+    {
+      "title": "Phase 1 — Device ingestion path",
+      "layout": "row",
+      "nodes": [
+        {
+          "id": "purifiers",
+          "label": "Quiet Purifiers",
+          "sublabel": "10k–50k units · mTLS",
+          "detail": "Publishes compact 120-byte JSON readings every 60s (or immediately on PM2.5 spikes ≥ 3 µg/m³) using per-device P-256 X.509 certificates."
+        },
+        {
+          "id": "mqtt",
+          "label": "Managed MQTT Broker",
+          "sublabel": "TLS 1.3 · QoS 1",
+          "variant": "highlight",
+          "detail": "Terminates mTLS at the edge, enforces per-device topic ACLs, and absorbs Wi-Fi reconnect bursts without exposing origin workers."
+        },
+        {
+          "id": "worker",
+          "label": "Ingestion Worker",
+          "sublabel": "5s micro-batches",
+          "detail": "Stateless Node/Go consumers validate schemas, deduplicate by (device_id, ts), and fan out writes every 5 seconds."
+        }
+      ]
+    },
+    {
+      "title": "Phase 2 — Dual storage & live client push",
+      "layout": "branch",
+      "nodes": [
+        {
+          "id": "fanout",
+          "label": "Validated Telemetry Batch",
+          "sublabel": "Idempotent upsert + cache",
+          "detail": "Splits current-state snapshots from historical time-series rows so app opens never hit disk-heavy range scans."
+        },
+        {
+          "id": "redis-sse",
+          "label": "Redis Hot State → SSE",
+          "sublabel": "Live PM2.5 & fan mode",
+          "variant": "highlight",
+          "detail": "Serves instant current-room cards and streams real-time updates to companion apps over standard HTTP/2 Server-Sent Events."
+        },
+        {
+          "id": "pg-ts",
+          "label": "Partitioned PostgreSQL",
+          "sublabel": "30-day charts & filter life",
+          "detail": "Daily range partitions store 90 days of raw telemetry alongside relational user accounts, warranties, and NFC reorder records."
+        }
+      ],
+      "footerNode": {
+        "id": "dlq",
+        "label": "Dead-Letter Queue (S3 Replay)",
+        "sublabel": "Retained 14 days for malformed or delayed payloads",
+        "variant": "dashed",
+        "detail": "Captures schema mismatches or clock-skewed firmware packets so ingestion never blocks healthy devices."
+      },
+      "caption": "Start in a single region with queue backpressure before introducing Kafka or microservices."
+    }
+  ]
+}
+\`\`\`
+
+### Key Design Takeaways
 1. **Device → Managed MQTT Broker**: Devices publish a compact JSON payload every 60 seconds (or immediately on fan-speed changes) over TLS 1.3 with mutual device certificates.
-2. **Stateless Ingestion Worker**: Batches incoming telemetry every 5 seconds and writes two places:
-   - **Hot state store (Redis)** for instant "current PM2.5 / fan mode" app reads.
-   - **Time-series store (PostgreSQL partitioned tables)** for 30-day charts and filter-life calculations.
-3. **Client Push via SSE**: Stream live room-air updates to active companion app sessions with Server-Sent Events—simpler to load-balance and reconnect than raw WebSockets.
-
-> Start with a single region and queue backpressure before introducing Kafka or microservices.`,
+2. **Stateless Ingestion Worker**: Batches incoming telemetry every 5 seconds into Redis (hot state) and partitioned PostgreSQL (history).
+3. **Client Push via SSE**: Stream live room-air updates to active companion app sessions with Server-Sent Events—simpler to load-balance and reconnect than raw WebSockets.`,
         createdAt: step(1),
       },
       {
         id: 'long-u2',
         role: 'user',
         toolMode: 'chat',
-        content: 'How should we handle offline buffering when home Wi-Fi drops overnight?',
+        content: 'How should we handle offline buffering when home Wi-Fi drops overnight, and how should the companion app UI communicate sync status?',
         createdAt: step(4),
       },
       {
         id: 'long-a2',
         role: 'assistant',
         toolMode: 'chat',
-        content: `Home routers reboot at 3:00 AM more often than teams expect. Treat intermittent connectivity as normal operation:
+        thinkingDurationMs: 2800,
+        thinking: `1. Flash/SRAM budget on consumer MCUs is tight; 720 samples × ~32 bytes binary struct = ~23 KB, which fits comfortably in a fixed ring buffer.\n2. Reconnect storm prevention requires randomized backoff jitter (2–15s) plus batched idempotent flush.\n3. In the companion app UI, avoid loud red disconnect banners for brief 3 AM router reboots—use a calm sync caption and clickable inspection wireframe.`,
+        content: `Home routers reboot at 3:00 AM more often than teams expect. Treat intermittent connectivity as normal operation on both firmware and UI:
 
 - **Ring Buffer in Flash/SRAM**: Store the last **720 samples** (12 hours at 1-minute cadence) in a fixed-size circular buffer (~24 KB total).
-- **Monotonic Device Sequence + Timestamp**: Tag each reading with \`seq\` and UTC epoch (synced via NTP on boot). If NTP hasn't synced yet, store relative uptime seconds and let the server reconcile on reconnect.
-- **Jittered Reconnect & Chunked Flush**: When Wi-Fi returns, wait a random \`2–15s\` jitter (prevents thundering herds after ISP outages), then flush buffered points in batches of 50 with idempotent upserts keyed on \`(device_id, recorded_at)\`.
-- **UI Honesty**: Show a quiet *"Synced 4m ago"* caption rather than flashing red disconnect banners for brief drops.`,
+- **Monotonic Device Sequence + Timestamp**: Tag each reading with \`seq\` and UTC epoch (synced via NTP on boot).
+- **Jittered Reconnect & Chunked Flush**: When Wi-Fi returns, wait a random \`2–15s\` jitter, then flush buffered points in batches of 50 with idempotent upserts keyed on \`(device_id, recorded_at)\`.
+
+Here is an interactive wireframe of the companion app room screen showing calm offline-sync feedback—click any region to inspect its behavior:
+
+\`\`\`wireframe
+{
+  "title": "Companion App — Bedroom Air Monitor",
+  "subtitle": "Click any wireframe zone to inspect live/offline UX rules.",
+  "device": "mobile",
+  "regions": [
+    {
+      "id": "wf-header",
+      "label": "Room Header & Quiet Sync Caption",
+      "role": "header",
+      "span": "full",
+      "detail": "Displays room name and a calm 'Synced 4m ago' caption. Only escalates to an actionable Wi-Fi troubleshooting prompt after 45+ minutes offline."
+    },
+    {
+      "id": "wf-pm25",
+      "label": "Current PM2.5",
+      "role": "metric",
+      "value": "6 µg/m³",
+      "span": "half",
+      "detail": "Reads instantaneously from Redis hot state over SSE. Smoothly interpolates when buffered readings backfill."
+    },
+    {
+      "id": "wf-acoustic",
+      "label": "Acoustic Mode",
+      "role": "metric",
+      "value": "21 dB · Sleep",
+      "span": "half",
+      "detail": "Optimistic UI toggle sends MQTT command QoS 1; reverts cleanly with a subtle toast only if device ACK times out after 6 seconds."
+    },
+    {
+      "id": "wf-trend",
+      "label": "24h / 7d / 30d Air Quality Chart",
+      "role": "chart",
+      "span": "full",
+      "detail": "Renders server-downsampled buckets (~320 points max) with dotted interpolation during brief Wi-Fi gaps until the ring buffer flushes."
+    },
+    {
+      "id": "wf-filter",
+      "label": "HEPA H13 Filter Health",
+      "role": "cta",
+      "value": "74% · Reorder",
+      "span": "full",
+      "detail": "Tracks cumulative particle mass rather than calendar days alone, with one-tap NFC or in-app replacement filter checkout."
+    }
+  ]
+}
+\`\`\``,
         createdAt: step(5),
       },
       {
@@ -79,23 +233,96 @@ export function createLongSampleThread(now: number = Date.now()): ChatThread {
         role: 'user',
         toolMode: 'chat',
         content:
-          'Compare PostgreSQL time-series partitioning vs. a dedicated TSDB like Timescale or InfluxDB for 50,000 active purifiers.',
+          'Compare PostgreSQL time-series partitioning vs. TimescaleDB vs. ClickHouse for 50,000 active purifiers.',
         createdAt: step(8),
       },
       {
         id: 'long-a3',
         role: 'assistant',
         toolMode: 'chat',
-        content: `At 50,000 devices reporting once per minute, you write ~833 rows/sec (~72M rows/day). That sits comfortably inside PostgreSQL when partitioned properly.
+        thinkingDurationMs: 3600,
+        thinking: `1. Calculate write volume: 50,000 devices × 1 sample/min = 833 rows/sec ≈ 72M rows/day.\n2. Score plain Postgres partitions, TimescaleDB, and ClickHouse across operational simplicity, write throughput, storage compression, relational joins, and team velocity.\n3. Provide an interactive decision matrix so the engineering lead can shift criterion weights live and verify whether TimescaleDB stays #1.`,
+        searchQueries: [
+          'TimescaleDB compression ratio IoT telemetry benchmarks',
+          'PostgreSQL declarative partitioning vs ClickHouse operational overhead',
+        ],
+        references: [
+          {
+            id: 'ref-a3-1',
+            index: 1,
+            title: 'TimescaleDB Hypertable Compression & Continuous Aggregates',
+            url: 'https://docs.timescale.com/use-timescale/latest/compression/',
+            domain: 'docs.timescale.com',
+            snippet: 'Columnar segment compression routinely reduces IoT sensor storage by 85–92% while preserving standard SQL.',
+          },
+          {
+            id: 'ref-a3-2',
+            index: 2,
+            title: 'ClickHouse MergeTree Engine for High-Volume Telemetry',
+            url: 'https://clickhouse.com/docs/en/engines/table-engines/mergetree-family/mergetree',
+            domain: 'clickhouse.com',
+            snippet: 'Column-oriented storage optimized for analytical aggregations at hundreds of thousands of inserts per second.',
+          },
+          {
+            id: 'ref-a3-3',
+            index: 3,
+            title: 'PostgreSQL Partition Management Best Practices',
+            url: 'https://www.postgresql.org/docs/current/ddl-partitioning.html',
+            domain: 'postgresql.org',
+            snippet: 'Managing daily partitions with pg_partman and BRIN indexes for append-only sensor logs.',
+          },
+        ],
+        content: `At 50,000 devices reporting once per minute, you write ~833 rows/sec (~72M rows/day). Adjust the weights below to match your team's priorities:
 
-| Dimension | Plain Postgres (Daily Partitions) | TimescaleDB (Postgres Extension) | Dedicated TSDB (Influx / ClickHouse) |
+\`\`\`decision-matrix
+{
+  "title": "Interactive storage decision matrix",
+  "subtitle": "Illustrative engineering fit scores (1–10) for a 50k-unit connected appliance fleet.",
+  "maxScore": 10,
+  "options": ["Plain Postgres", "TimescaleDB", "ClickHouse"],
+  "criteria": [
+    {
+      "id": "ops",
+      "label": "Operational simplicity",
+      "weight": 25,
+      "scores": { "Plain Postgres": 9, "TimescaleDB": 8, "ClickHouse": 5 }
+    },
+    {
+      "id": "compression",
+      "label": "Storage compression",
+      "weight": 25,
+      "scores": { "Plain Postgres": 5, "TimescaleDB": 9, "ClickHouse": 10 }
+    },
+    {
+      "id": "joins",
+      "label": "Relational joins & SQL ecosystem",
+      "weight": 20,
+      "scores": { "Plain Postgres": 10, "TimescaleDB": 10, "ClickHouse": 5 }
+    },
+    {
+      "id": "throughput",
+      "label": "Write & rollup throughput",
+      "weight": 15,
+      "scores": { "Plain Postgres": 7, "TimescaleDB": 9, "ClickHouse": 10 }
+    },
+    {
+      "id": "velocity",
+      "label": "Team onboarding speed",
+      "weight": 15,
+      "scores": { "Plain Postgres": 10, "TimescaleDB": 9, "ClickHouse": 6 }
+    }
+  ]
+}
+\`\`\`
+
+| Dimension | Plain Postgres (Daily Partitions) | TimescaleDB (Postgres Extension) | Dedicated TSDB (ClickHouse) |
 | :--- | :--- | :--- | :--- |
-| **Operational Overhead** | Lowest — 1 database to back up | Low — standard SQL + auto-chunks | Medium–High — separate cluster & query language |
-| **Write Throughput** | Easily handles 5k–15k rows/sec | 50k+ rows/sec with compression | 200k+ rows/sec |
-| **Storage Compression** | ~85 bytes/row (~6 GB/day) | 85–92% columnar compression (~0.6 GB/day) | 90%+ columnar compression |
-| **30-Day Rollups** | Materialized hourly table via cron | Continuous aggregates built-in | Native downsampling |
+| **Operational Overhead** | Lowest — 1 database to back up | Low — standard SQL + auto-chunks | Medium–High — separate cluster & ETL |
+| **Write Throughput** | 5k–15k rows/sec | 50k+ rows/sec with compression | 200k+ rows/sec |
+| **Storage Compression** | ~85 bytes/row (~6 GB/day) | 85–92% compression (~0.6 GB/day) | 90%+ compression (~0.45 GB/day) |
+| **30-Day Rollups** | Materialized hourly table via cron | Continuous aggregates built-in | Materialized views |
 
-**Verdict**: Use **PostgreSQL + TimescaleDB** (or native Postgres with daily partitions + hourly rollup table). You keep relational joins with user accounts and warranties without running a second database engine.`,
+**Verdict**: **PostgreSQL + TimescaleDB** wins unless your team prioritizes raw multi-million-row analytics over running a single relational + time-series engine.`,
         createdAt: step(9),
       },
       {
@@ -178,23 +405,63 @@ Always cap \`samples\` to at most 100 items per request and reject payloads olde
         role: 'user',
         toolMode: 'chat',
         content:
-          'Our frontend dashboard feels sluggish when rendering 30 days of air-quality readings. How do we optimize it?',
+          'Our frontend dashboard feels sluggish when rendering 30 days of air-quality readings. How do we optimize it and what latency improvements should we expect?',
         createdAt: step(19),
       },
       {
         id: 'long-a6',
         role: 'assistant',
         toolMode: 'chat',
+        thinkingDurationMs: 2400,
+        thinking: `1. 30 days × 1,440 readings/day = 43,200 points — sending raw JSON + rendering SVG path nodes stalls mobile browsers for >600ms.\n2. Compare median end-to-end load & render latency across raw Postgres scans, LTTB server downsampling, continuous aggregates, and cached hourly rollups.\n3. Present the measured benchmark distribution cleanly as a horizontal bar chart.`,
+        searchQueries: [
+          'LTTB time series downsampling algorithm chart performance',
+          'TimescaleDB continuous aggregates query latency benchmark',
+        ],
+        references: [
+          {
+            id: 'ref-a6-1',
+            index: 1,
+            title: 'Downsampling Time Series for Visual Representation (LTTB)',
+            url: 'https://skemman.is/handle/1946/15343',
+            domain: 'skemman.is',
+            snippet: 'Largest-Triangle-Three-Buckets reduces tens of thousands of sensor readings to ~350 visual points while preserving peaks.',
+          },
+          {
+            id: 'ref-a6-2',
+            index: 2,
+            title: 'HTTP Caching Strategies for Immutable Time Windows',
+            url: 'https://developer.mozilla.org/en-US/docs/Web/HTTP/Caching',
+            domain: 'developer.mozilla.org',
+            snippet: 'Immutable completed buckets can be cached at edge or client for 1 hour, leaving only the live tail dynamic.',
+          },
+        ],
         content: `Thirty days of 1-minute data is **43,200 points**—shipping or SVG-rendering all of them on a 700px-wide chart guarantees main-thread jank.
 
+\`\`\`chart-bar
+{
+  "title": "Median 30-day chart load & render latency",
+  "subtitle": "Lower is better · milliseconds (API query + transfer + browser paint)",
+  "unit": "ms",
+  "lowerIsBetter": true,
+  "sourceLabel": "Internal Staging Benchmark",
+  "footnote": "Measured on 43,200 telemetry rows per device over 4G mobile throttling.",
+  "items": [
+    { "label": "Cached Rollup + Live Tail", "value": 42, "highlight": true, "note": "Completed 2-hour buckets served from edge cache; only today's delta hits Postgres." },
+    { "label": "Continuous Aggregate (360 pts)", "value": 68, "note": "Pre-materialized TimescaleDB 2-hour rollups with min/avg/max envelope." },
+    { "label": "Server LTTB Downsample", "value": 134, "note": "Preserves sharp cooking-smoke spikes while reducing payload by 99%." },
+    { "label": "SQL time_bucket() Live Scan", "value": 248, "note": "Acceptable on warm cache but spikes under concurrent evening load." },
+    { "label": "Canvas Render (Raw 43k pts)", "value": 510, "note": "Avoids SVG DOM bloat but still transfers ~1.8 MB gzipped JSON." },
+    { "label": "Raw SVG Path (43,200 pts)", "value": 920, "note": "Main-thread layout jank and delayed hover tooltips on mid-range phones." }
+  ]
+}
+\`\`\`
+
 ### Four High-Impact Fixes
-1. **Server-Side Bucket Resolution**: Match SQL aggregation to the selected range:
-   - \`24h\` → 5-minute buckets (~288 points)
-   - \`7d\` → 30-minute buckets (~336 points)
-   - \`30d\` → 2-hour buckets with min/avg/max envelope (~360 points)
-2. **LTTB Downsampling**: If raw spike visibility matters (e.g., cooking smoke peaks), run Largest-Triangle-Three-Buckets downsampling to ~350 visual points while preserving peaks.
-3. **Cache Immutable Past Buckets**: Completed hourly/daily buckets never change—set \`Cache-Control: private, max-age=3600\` and merge only today's live tail.
-4. **Decouple Hover Tooltip State**: Render the chart path in a memoized layer and update only a lightweight crosshair overlay on pointer move.`,
+1. **Server-Side Bucket Resolution**: \`24h\` → 5m buckets (~288 pts), \`7d\` → 30m (~336 pts), \`30d\` → 2h buckets with min/avg/max envelope (~360 pts).
+2. **LTTB Downsampling**: Run Largest-Triangle-Three-Buckets when raw spike visibility matters.
+3. **Cache Immutable Past Buckets**: Completed hourly/daily buckets never change—set \`Cache-Control: private, max-age=3600\`.
+4. **Decouple Hover Tooltip State**: Memoize the chart path and update only a lightweight crosshair overlay on pointer move.`,
         createdAt: step(20),
       },
       {
@@ -230,19 +497,30 @@ Always cap \`samples\` to at most 100 items per request and reject payloads olde
         toolMode: 'chat',
         content: `Page humans **only for user-visible symptoms**, and route infrastructure warnings to daily digests.
 
-### Alert Severity Tiers
-- **Page Immediately (P1)**:
-  - Telemetry ingest success rate drops below **99.0% for 5 consecutive minutes**
-  - Companion API p99 latency exceeds **1,500ms** or 5xx rate > 2% for 5 minutes
-  - Fleet-wide connected device count drops > 15% in 10 minutes (gateway or cert outage)
-- **Slack Warning — Business Hours (P2)**:
-  - Database disk utilization > 75%
-  - Dead-letter queue depth rising steadily over 30 minutes
-  - Firmware OTA rollout failure rate > 1.5% on canary cohort
-- **Dashboard Only (No Alert)**:
-  - Individual home Wi-Fi disconnects, CPU spikes under 2 minutes, or single-device malformed packets.
+\`\`\`chart-multi
+{
+  "title": "Alerting strategy capability comparison",
+  "subtitle": "Illustrative operational assessment on a 1–5 scale.",
+  "maxValue": 5,
+  "series": [
+    { "key": "speed", "label": "Detection speed", "color": "teal" },
+    { "key": "signal", "label": "Signal-to-noise", "color": "indigo" },
+    { "key": "clarity", "label": "Actionability", "color": "amber" }
+  ],
+  "rows": [
+    { "label": "SLO Burn-Rate Alerts", "values": { "speed": 4, "signal": 5, "clarity": 5 } },
+    { "label": "Symptom P1 + Runbook", "values": { "speed": 5, "signal": 5, "clarity": 5 } },
+    { "label": "Queue Depth Warnings", "values": { "speed": 3, "signal": 4, "clarity": 4 } },
+    { "label": "Static CPU Thresholds", "values": { "speed": 4, "signal": 2, "clarity": 2 } },
+    { "label": "Per-Device Disconnects", "values": { "speed": 5, "signal": 1, "clarity": 1 } }
+  ]
+}
+\`\`\`
 
-Every P1 alert must link directly to a 1-page runbook with the exact rollback or traffic-shedding command.`,
+### Alert Severity Tiers
+- **Page Immediately (P1)**: Telemetry ingest < **99.0% for 5m**, companion API p99 > **1,500ms**, or fleet-wide connected count drops > 15% in 10m.
+- **Slack Warning — Business Hours (P2)**: DB disk > 75%, rising DLQ depth over 30m, or OTA canary failure > 1.5%.
+- **Dashboard Only (No Alert)**: Individual home Wi-Fi disconnects, brief CPU spikes < 2m, or single-device malformed packets.`,
         createdAt: step(26),
       },
       {
@@ -256,7 +534,19 @@ Every P1 alert must link directly to a 1-page runbook with the exact rollback or
         id: 'long-a9',
         role: 'assistant',
         toolMode: 'chat',
-        content: `Assuming 1-minute telemetry (compressed to ~120 bytes/msg), 90-day retention, and ~15% daily active companion app usage:
+        content: `Assuming 1-minute active telemetry (compressed to ~120 bytes/msg), 90-day retention, and ~15% daily active companion app usage:
+
+\`\`\`stats
+{
+  "title": "Unit economics snapshot (50,000 connected units)",
+  "items": [
+    { "label": "Monthly Infra", "value": "$1,750", "note": "All-in managed stack" },
+    { "label": "Cost / Device", "value": "$0.035", "delta": "-33% vs 10k tier", "trend": "up" },
+    { "label": "Sleep Cadence Savings", "value": "~55%", "delta": "Drops to $0.016/mo", "trend": "up" },
+    { "label": "Daily Write Load", "value": "72M rows", "note": "~0.6 GB compressed" }
+  ]
+}
+\`\`\`
 
 | Fleet Size | MQTT / Edge Ingress | Compute (API + Workers) | Managed Postgres + Redis | Observability & Backups | Estimated Total / Mo | Cost / Device / Mo |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |

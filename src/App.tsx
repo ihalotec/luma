@@ -3,7 +3,6 @@ import {
   ArrowDown,
   ArrowUpRight,
   Code2,
-  EyeOff,
   Folder,
   Image as ImageIcon,
   Paperclip,
@@ -58,7 +57,7 @@ const STORAGE_PROJECTS_KEY = 'luma_workspace_projects_v1';
 const STORAGE_SETTINGS_KEY = 'luma_workspace_settings_v1';
 const STORAGE_STUDIO_WIDTH_KEY = 'luma_studio_width_v1';
 const STORAGE_SIDEBAR_MODE_KEY = 'luma_sidebar_mode_v1';
-const STORAGE_LONG_CHAT_SEEDED_KEY = 'luma_long_chat_seeded_v1';
+const STORAGE_LONG_CHAT_SEEDED_KEY = 'luma_long_chat_seeded_v2';
 
 const DEFAULT_STUDIO_WIDTH = 52;
 const MIN_STUDIO_WIDTH = 34;
@@ -93,10 +92,10 @@ function loadInitialThreads(): ChatThread[] {
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed)) {
       const alreadySeeded = window.localStorage.getItem(STORAGE_LONG_CHAT_SEEDED_KEY) === '1';
-      const hasLongSample = parsed.some((t: ChatThread) => t.id === LONG_SAMPLE_THREAD_ID);
-      if (!alreadySeeded && !hasLongSample) {
+      if (!alreadySeeded) {
         window.localStorage.setItem(STORAGE_LONG_CHAT_SEEDED_KEY, '1');
-        return [createLongSampleThread(), ...parsed];
+        const withoutOldSample = parsed.filter((t: ChatThread) => t.id !== LONG_SAMPLE_THREAD_ID);
+        return [createLongSampleThread(), ...withoutOldSample];
       }
       return parsed;
     }
@@ -532,7 +531,38 @@ export default function App() {
             reasoningMode: settings.reasoningMode,
             responseTone: settings.responseTone,
             customInstructions: settings.customInstructions,
+            useWebSearch: true,
             signal: controller.signal,
+            onThoughtDelta: (thoughtChunk) => {
+              updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
+                msgs.map((m) =>
+                  m.id === assistantMsgId
+                    ? { ...m, thinking: (m.thinking ?? '') + thoughtChunk, error: undefined }
+                    : m
+                )
+              );
+            },
+            onThinkingDuration: (ms) => {
+              updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
+                msgs.map((m) =>
+                  m.id === assistantMsgId ? { ...m, thinkingDurationMs: ms } : m
+                )
+              );
+            },
+            onSearchQueries: (queries) => {
+              updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
+                msgs.map((m) =>
+                  m.id === assistantMsgId ? { ...m, searchQueries: queries } : m
+                )
+              );
+            },
+            onReferences: (refs) => {
+              updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
+                msgs.map((m) =>
+                  m.id === assistantMsgId ? { ...m, references: refs } : m
+                )
+              );
+            },
             onDelta: (chunk) => {
               updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
                 msgs.map((m) =>
@@ -645,7 +675,17 @@ export default function App() {
 
     updateMessagesForSession(activeThreadId, isTemporaryMode, (msgs) =>
       msgs.map((m) =>
-        m.id === assistantMessageId ? { ...m, content: '', error: undefined } : m
+        m.id === assistantMessageId
+          ? {
+              ...m,
+              content: '',
+              thinking: undefined,
+              thinkingDurationMs: undefined,
+              searchQueries: undefined,
+              references: undefined,
+              error: undefined,
+            }
+          : m
       )
     );
 
@@ -1033,95 +1073,64 @@ export default function App() {
         onOpenSettings={() => setSettingsOpen(true)}
       />
 
-      {/* Main Content Area (Chat + Optional Resizable Studio Canvas) */}
-      <div className="flex min-w-0 flex-1 flex-col">
-        {/* Clean Minimalist Top Bar (model selector moved right onto the chatbox) */}
-        <header className="no-print flex h-14 shrink-0 items-center justify-between gap-4 border-b border-neutral-200/70 px-3 sm:px-5 dark:border-neutral-800/80">
-          <div className="flex min-w-0 items-center gap-2">
-            {/* 3-State Sidebar Trigger when Sidebar is Hidden */}
-            {sidebarMode === 'hidden' && (
+      {/* Center Chat Column + Full-Height Right Studio Panel (matching left sidebar height) */}
+      <div ref={splitContainerRef} className="relative flex min-w-0 flex-1 overflow-hidden">
+        <div className="flex min-w-0 flex-1 flex-col">
+          {/* Clean Minimalist Top Bar (model selector moved right onto the chatbox) */}
+          <header className="no-print flex h-14 shrink-0 items-center justify-between gap-4 border-b border-neutral-200/70 px-3 sm:px-5 dark:border-neutral-800/80">
+            <div className="flex min-w-0 items-center gap-2">
+              {/* 3-State Sidebar Trigger when Sidebar is Hidden */}
+              {sidebarMode === 'hidden' && (
+                <button
+                  type="button"
+                  onClick={cycleSidebarMode}
+                  aria-label={getSidebarToggleMeta('hidden').label}
+                  title={getSidebarToggleMeta('hidden').title}
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-neutral-600 transition-colors hover:bg-neutral-100 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white"
+                >
+                  <SidebarStateIcon mode="hidden" className="h-[18px] w-[18px]" />
+                </button>
+              )}
+
+              {/* Clean Breadcrumb: Luma / Project / Thread */}
+              <div className="flex min-w-0 items-center gap-2 text-sm">
+                <span className="font-semibold tracking-tight whitespace-nowrap text-neutral-900 dark:text-neutral-100">
+                  Luma
+                </span>
+                {currentProject && (
+                  <>
+                    <span className="text-neutral-300 dark:text-neutral-700">/</span>
+                    <span className="inline-flex max-w-[160px] items-center gap-1.5 truncate text-xs font-medium text-neutral-600 dark:text-neutral-300">
+                      <Folder className="h-3.5 w-3.5 shrink-0 text-teal-700 dark:text-teal-400" />
+                      <span className="truncate">{currentProject.name}</span>
+                    </span>
+                  </>
+                )}
+                {activeThread && (
+                  <>
+                    <span className="hidden text-neutral-300 sm:inline dark:text-neutral-700">/</span>
+                    <span className="hidden max-w-[260px] truncate text-xs text-neutral-500 sm:inline dark:text-neutral-400">
+                      {activeThread.title}
+                    </span>
+                  </>
+                )}
+              </div>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1.5">
               <button
                 type="button"
-                onClick={cycleSidebarMode}
-                aria-label={getSidebarToggleMeta('hidden').label}
-                title={getSidebarToggleMeta('hidden').title}
-                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-neutral-600 transition-colors hover:bg-neutral-100 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white"
+                onClick={() => handleNewChat('chat', activeProjectId)}
+                aria-label="New chat"
+                title="New chat (⌘K)"
+                className="flex h-9 w-9 items-center justify-center rounded-lg text-neutral-600 transition-colors hover:bg-neutral-100 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white"
               >
-                <SidebarStateIcon mode="hidden" className="h-[18px] w-[18px]" />
+                <Plus className="h-[18px] w-[18px]" />
               </button>
-            )}
-
-            {/* Clean Breadcrumb: Luma / Project / Thread */}
-            <div className="flex min-w-0 items-center gap-2 text-sm">
-              <span className="font-semibold tracking-tight whitespace-nowrap text-neutral-900 dark:text-neutral-100">
-                Luma
-              </span>
-              {currentProject && (
-                <>
-                  <span className="text-neutral-300 dark:text-neutral-700">/</span>
-                  <span className="inline-flex max-w-[160px] items-center gap-1.5 truncate text-xs font-medium text-neutral-600 dark:text-neutral-300">
-                    <Folder className="h-3.5 w-3.5 shrink-0 text-teal-700 dark:text-teal-400" />
-                    <span className="truncate">{currentProject.name}</span>
-                  </span>
-                </>
-              )}
-              {activeThread && (
-                <>
-                  <span className="hidden text-neutral-300 sm:inline dark:text-neutral-700">/</span>
-                  <span className="hidden max-w-[260px] truncate text-xs text-neutral-500 sm:inline dark:text-neutral-400">
-                    {activeThread.title}
-                  </span>
-                </>
-              )}
             </div>
-          </div>
+          </header>
 
-          <div className="flex shrink-0 items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => {
-                if (isTemporaryMode) {
-                  setIsTemporaryMode(false);
-                  setTemporaryMessages([]);
-                  setActiveArtifactId(null);
-                  notify('Returned to standard chat');
-                } else {
-                  setIsTemporaryMode(true);
-                  setActiveThreadId(null);
-                  setActiveProjectId(null);
-                  setTemporaryMessages([]);
-                  setActiveArtifactId(null);
-                  notify('Temporary chat — not saved');
-                }
-              }}
-              aria-label={isTemporaryMode ? 'Exit temporary chat' : 'Start temporary chat'}
-              aria-pressed={isTemporaryMode}
-              title="Temporary chat (not saved to history)"
-              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
-                isTemporaryMode
-                  ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-950'
-                  : 'text-neutral-600 hover:bg-neutral-100 hover:text-neutral-950 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white'
-              }`}
-            >
-              <EyeOff className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Temporary</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => handleNewChat('chat', activeProjectId)}
-              aria-label="New chat"
-              title="New chat (⌘K)"
-              className="flex h-9 w-9 items-center justify-center rounded-lg text-neutral-600 transition-colors hover:bg-neutral-100 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white"
-            >
-              <Plus className="h-[18px] w-[18px]" />
-            </button>
-          </div>
-        </header>
-
-        {/* Split Workspace: Chat Column + Resizable Studio Panel */}
-        <div ref={splitContainerRef} className="relative flex min-h-0 flex-1 overflow-hidden">
-          <main className="relative flex min-w-0 flex-1 flex-col">
+          <main className="relative flex min-h-0 min-w-0 flex-1 flex-col">
             {isEmptyState ? (
               /* Clean Centered ChatGPT-Style Welcome Viewport */
               <div className="flex flex-1 flex-col items-center justify-center overflow-y-auto px-4 py-10 sm:px-6">
@@ -1297,56 +1306,56 @@ export default function App() {
               </>
             )}
           </main>
-
-          {/* Drag-to-Resize Studio Divider (Desktop lg+) */}
-          {activeArtifact && (
-            <div
-              role="separator"
-              tabIndex={0}
-              aria-orientation="vertical"
-              aria-label="Resize Studio panel"
-              aria-valuemin={MIN_STUDIO_WIDTH}
-              aria-valuemax={MAX_STUDIO_WIDTH}
-              aria-valuenow={Math.round(studioWidthPercent)}
-              title="Drag to resize Studio (double-click to reset)"
-              onPointerDown={handleStartStudioResize}
-              onDoubleClick={() => setStudioWidthPercent(DEFAULT_STUDIO_WIDTH)}
-              onKeyDown={handleResizeKeyDown}
-              className="group relative hidden w-2 shrink-0 cursor-col-resize items-center justify-center bg-transparent transition-colors focus-visible:outline-2 focus-visible:outline-teal-700 lg:flex"
-            >
-              <div
-                className={`h-full w-px transition-colors ${
-                  isResizingStudio
-                    ? 'bg-teal-600 dark:bg-teal-400'
-                    : 'bg-neutral-200/80 group-hover:bg-teal-600/70 dark:bg-neutral-800 dark:group-hover:bg-teal-400/70'
-                }`}
-              />
-              <div
-                className={`pointer-events-none absolute flex h-9 w-1 rounded-full transition-opacity ${
-                  isResizingStudio
-                    ? 'bg-teal-600 opacity-100 dark:bg-teal-400'
-                    : 'bg-neutral-400/70 opacity-0 group-hover:opacity-100 dark:bg-neutral-500'
-                }`}
-              />
-            </div>
-          )}
-
-          {/* Split Interactive Studio Pane (Image, PPT, HTML, Docs + Annotations) */}
-          {activeArtifact && (
-            <StudioPanel
-              artifact={activeArtifact}
-              widthPercent={studioWidthPercent}
-              onUpdateArtifact={handleUpdateArtifact}
-              onClose={() => setActiveArtifactId(null)}
-              onRefineDocument={handleRefineDocument}
-              onIterateVisual={handleIterateVisual}
-              onSendCommentsToChat={handleSendCommentsToChat}
-              onInsertCommentsToComposer={handleInsertCommentsToComposer}
-              onNotify={notify}
-              isRefining={isRefiningStudio}
-            />
-          )}
         </div>
+
+        {/* Full-Height Drag-to-Resize Studio Divider (Desktop lg+) */}
+        {activeArtifact && (
+          <div
+            role="separator"
+            tabIndex={0}
+            aria-orientation="vertical"
+            aria-label="Resize Studio panel"
+            aria-valuemin={MIN_STUDIO_WIDTH}
+            aria-valuemax={MAX_STUDIO_WIDTH}
+            aria-valuenow={Math.round(studioWidthPercent)}
+            title="Drag to resize Studio (double-click to reset)"
+            onPointerDown={handleStartStudioResize}
+            onDoubleClick={() => setStudioWidthPercent(DEFAULT_STUDIO_WIDTH)}
+            onKeyDown={handleResizeKeyDown}
+            className="group relative z-10 -mr-1 hidden h-full w-2 shrink-0 cursor-col-resize items-center justify-center bg-transparent transition-colors focus-visible:outline-2 focus-visible:outline-teal-700 lg:flex"
+          >
+            <div
+              className={`h-full w-px transition-colors ${
+                isResizingStudio
+                  ? 'bg-teal-600 dark:bg-teal-400'
+                  : 'bg-neutral-200/80 group-hover:bg-teal-600/70 dark:bg-neutral-800 dark:group-hover:bg-teal-400/70'
+              }`}
+            />
+            <div
+              className={`pointer-events-none absolute flex h-9 w-1 rounded-full transition-opacity ${
+                isResizingStudio
+                  ? 'bg-teal-600 opacity-100 dark:bg-teal-400'
+                  : 'bg-neutral-400/70 opacity-0 group-hover:opacity-100 dark:bg-neutral-500'
+              }`}
+            />
+          </div>
+        )}
+
+        {/* Full-Height Interactive Studio Right Panel (Image, PPT, HTML, Docs + Annotations) */}
+        {activeArtifact && (
+          <StudioPanel
+            artifact={activeArtifact}
+            widthPercent={studioWidthPercent}
+            onUpdateArtifact={handleUpdateArtifact}
+            onClose={() => setActiveArtifactId(null)}
+            onRefineDocument={handleRefineDocument}
+            onIterateVisual={handleIterateVisual}
+            onSendCommentsToChat={handleSendCommentsToChat}
+            onInsertCommentsToComposer={handleInsertCommentsToComposer}
+            onNotify={notify}
+            isRefining={isRefiningStudio}
+          />
+        )}
       </div>
 
       {/* Full-Window Drag-and-Drop Overlay */}

@@ -123,6 +123,15 @@ export type StudioArtifact =
   | VisualArtifact
   | HtmlArtifact;
 
+export interface SearchReference {
+  id: string;
+  index: number;
+  title: string;
+  url: string;
+  domain: string;
+  snippet?: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -131,6 +140,10 @@ export interface ChatMessage {
   toolMode?: ToolMode;
   attachments?: Attachment[];
   artifact?: StudioArtifact;
+  thinking?: string;
+  thinkingDurationMs?: number;
+  searchQueries?: string[];
+  references?: SearchReference[];
   error?: string;
 }
 

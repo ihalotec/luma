@@ -6,6 +6,7 @@ import {
   Code2,
   Copy,
   FileText,
+  Globe,
   Image as ImageIcon,
   Pencil,
   Presentation,
@@ -17,6 +18,7 @@ import {
 import type { ChatMessage, StudioArtifact } from '../types/chat';
 import { computeDocumentStats, formatFileSize } from '../utils/chatLogic';
 import { sanitizeSvgMarkup, svgToDataUrl } from '../utils/svgSanitizer';
+import { AssistantMetaBlocks } from './AssistantMetaBlocks';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { LumaMark } from './LumaMark';
 
@@ -45,6 +47,7 @@ export function MessageList({
   const [speakingId, setSpeakingId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState('');
+  const [expandedRefsId, setExpandedRefsId] = useState<string | null>(null);
   const [lightboxImage, setLightboxImage] = useState<{ src: string; name: string } | null>(null);
 
   const handleCopy = async (id: string, text: string) => {
@@ -202,7 +205,13 @@ export function MessageList({
           );
         }
 
-        // Assistant message with subtle LumaMark
+        // Assistant message with expandable thinking, Perplexity-style references & rich UI blocks
+        const hasRefs = Boolean(msg.references && msg.references.length > 0);
+        const hasMeta =
+          Boolean(msg.thinking) ||
+          Boolean(msg.searchQueries && msg.searchQueries.length > 0) ||
+          hasRefs;
+
         return (
           <article key={msg.id} className="group flex items-start gap-3.5">
             <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-neutral-200/80 bg-white text-teal-700 dark:border-neutral-700/80 dark:bg-[#262626] dark:text-teal-400">
@@ -232,16 +241,37 @@ export function MessageList({
                   </div>
                 ) : (
                   <>
+                    {/* Expandable Thinking + Perplexity-style Search & Sources */}
+                    {hasMeta && (
+                      <AssistantMetaBlocks
+                        thinking={msg.thinking}
+                        thinkingDurationMs={msg.thinkingDurationMs}
+                        searchQueries={msg.searchQueries}
+                        references={msg.references}
+                        isStreaming={isCurrentlyStreaming}
+                        hasAnswerContent={Boolean(msg.content)}
+                        referencesDrawerOpen={expandedRefsId === msg.id}
+                        onToggleReferencesDrawer={() =>
+                          setExpandedRefsId((prev) => (prev === msg.id ? null : msg.id))
+                        }
+                      />
+                    )}
+
                     {msg.content ? (
                       <MarkdownRenderer content={msg.content} />
                     ) : isCurrentlyStreaming ? (
                       <div className="space-y-2.5 py-1.5" aria-label="Generating response">
+                        {!hasMeta && (
+                          <p className="text-xs font-medium text-neutral-500 dark:text-neutral-400">
+                            Thinking & searching...
+                          </p>
+                        )}
                         <div className="h-3.5 w-3/4 animate-pulse rounded-md bg-neutral-200/80 dark:bg-neutral-800" />
                         <div className="h-3.5 w-1/2 animate-pulse rounded-md bg-neutral-200/60 dark:bg-neutral-800/80" />
                       </div>
                     ) : null}
 
-                    {/* Studio Artifact Card (Document, Slide Deck, or Visual) */}
+                    {/* Studio Artifact Card (Document, Slide Deck, HTML, or Visual) */}
                     {msg.artifact && (
                       <ArtifactCard
                         artifact={msg.artifact}
@@ -255,7 +285,7 @@ export function MessageList({
 
               {/* Quiet Action Bar */}
               {!isCurrentlyStreaming && !msg.error && msg.content && (
-                <div className="mt-2 flex items-center gap-0.5 text-neutral-400">
+                <div className="mt-2 flex flex-wrap items-center gap-0.5 text-neutral-400">
                   <button
                     type="button"
                     onClick={() => handleCopy(msg.id, msg.content)}
@@ -290,6 +320,23 @@ export function MessageList({
                   >
                     {speakingId === msg.id ? <VolumeX className="h-3.5 w-3.5 text-teal-700 dark:text-teal-400" /> : <Volume2 className="h-3.5 w-3.5" />}
                   </button>
+                  {hasRefs && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedRefsId((prev) => (prev === msg.id ? null : msg.id))
+                      }
+                      aria-label="Toggle references list"
+                      className={`ml-1 inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 ${
+                        expandedRefsId === msg.id
+                          ? 'bg-neutral-100 text-neutral-900 dark:bg-neutral-800 dark:text-neutral-100'
+                          : 'text-neutral-500 hover:bg-neutral-100 hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-neutral-200'
+                      }`}
+                    >
+                      <Globe className="h-3.5 w-3.5" />
+                      <span>Sources ({msg.references!.length})</span>
+                    </button>
+                  )}
                 </div>
               )}
             </div>

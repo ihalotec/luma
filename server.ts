@@ -166,7 +166,17 @@ function buildSystemInstruction(responseTone?: string, customInstructions?: stri
       ? `\n\nUser preferences:\n${customInstructions.trim().slice(0, 1200)}`
       : '';
 
-  return `You are Luma, a calm, capable everyday AI assistant. Help the user with general questions, photo and document analysis, writing, brainstorming, and practical problem-solving.\n\nStyle guideline: ${toneGuide}${custom}`;
+  const richUiGuide = `
+When visual structure genuinely improves clarity (such as benchmarks, architecture flows, UI layouts, trade-off decisions, or KPI summaries), you may embed compact valid JSON inside one of these fenced code blocks:
+- \`\`\`chart-bar\`\`\` — Horizontal bar benchmark: {"title":"...","subtitle":"...","unit":"ms","items":[{"label":"...","value":136,"highlight":true,"note":"..."}],"sourceLabel":"...","footnote":"..."}
+- \`\`\`chart-multi\`\`\` — Multi-metric comparison: {"title":"...","subtitle":"...","maxValue":5,"series":[{"key":"speed","label":"Speed","color":"teal"},{"key":"rigor","label":"Rigor","color":"indigo"}],"rows":[{"label":"Option A","values":{"speed":5,"rigor":3}}]}
+- \`\`\`decision-matrix\`\`\` — Interactive weighted trade-off matrix: {"title":"Interactive decision matrix","subtitle":"...","maxScore":10,"options":["Option A","Option B"],"criteria":[{"id":"c1","label":"Performance","weight":30,"scores":{"Option A":9,"Option B":7}}]}
+- \`\`\`diagram\`\`\` — Clickable multi-phase architecture/flow diagram: {"title":"...","phases":[{"title":"Phase 1 — ...","layout":"row"|"stack"|"branch","nodes":[{"id":"n1","label":"...","sublabel":"...","variant":"default"|"highlight"|"dashed","detail":"..."}],"footerNode":{"id":"f1","label":"...","variant":"dashed","detail":"..."},"caption":"..."}]}
+- \`\`\`wireframe\`\`\` — Clickable UI wireframe: {"title":"...","device":"desktop"|"mobile","regions":[{"id":"r1","label":"Header","role":"header"|"sidebar"|"metric"|"chart"|"list"|"cta"|"panel","value":"...","span":"full"|"half"|"third","detail":"..."}]}
+- \`\`\`stats\`\`\` — KPI metric strip: {"title":"...","items":[{"label":"...","value":"21 dB","delta":"-38% noise","trend":"up"|"down"|"neutral"}]}
+Only use valid JSON inside these blocks (no comments or trailing commas) and pair them with concise prose.`;
+
+  return `You are Luma, a calm, capable everyday AI assistant. Help the user with general questions, photo and document analysis, writing, brainstorming, and practical problem-solving.\n\nStyle guideline: ${toneGuide}\n${richUiGuide}${custom}`;
 }
 
 export function createApp() {
@@ -181,9 +191,9 @@ export function createApp() {
     });
   });
 
-  // Streaming chat endpoint (supports multimodal photo & document attachments)
+  // Streaming chat endpoint (supports multimodal attachments, expandable thinking summaries, and Google Search references)
   app.post('/api/chat/stream', async (req, res) => {
-    const { messages, reasoningMode, responseTone, customInstructions } = req.body ?? {};
+    const { messages, reasoningMode, responseTone, customInstructions, useWebSearch } = req.body ?? {};
 
     if (!Array.isArray(messages) || messages.length === 0) {
       res.status(400).json({ error: 'At least one message is required.' });
@@ -218,6 +228,17 @@ export function createApp() {
     res.flushHeaders?.();
 
     const { model, thinkingLevel } = resolveChatModelConfig(reasoningMode);
+    const includeThoughts = reasoningMode !== 'instant';
+    const enableSearch = useWebSearch !== false;
+
+    const seenQueries = new Set<string>();
+    const refByUrl = new Map<
+      string,
+      { id: string; index: number; title: string; url: string; domain: string; snippet?: string }
+    >();
+
+    let thoughtStartMs: number | null = null;
+    let thoughtFinishedSent = false;
 
     try {
       const stream = await ai.models.generateContentStream({
@@ -225,16 +246,127 @@ export function createApp() {
         contents,
         config: {
           systemInstruction: buildSystemInstruction(responseTone, customInstructions),
-          thinkingConfig: { thinkingLevel },
+          thinkingConfig: includeThoughts
+            ? { thinkingLevel, includeThoughts: true }
+            : { thinkingLevel },
+          tools: enableSearch ? [{ googleSearch: {} }] : undefined,
         },
       });
 
       for await (const chunk of stream) {
         if (res.writableEnded) break;
-        const delta = chunk.text;
-        if (delta) {
-          res.write(`data: ${JSON.stringify({ delta })}\n\n`);
+
+        const candidate = chunk.candidates?.[0];
+        const parts = candidate?.content?.parts;
+
+        if (Array.isArray(parts) && parts.length > 0) {
+          for (const rawPart of parts) {
+            const part = rawPart as { thought?: boolean; text?: string };
+            if (!part.text) continue;
+
+            if (part.thought) {
+              if (thoughtStartMs === null) thoughtStartMs = Date.now();
+              res.write(`data: ${JSON.stringify({ thoughtDelta: part.text })}\n\n`);
+            } else {
+              if (thoughtStartMs !== null && !thoughtFinishedSent) {
+                thoughtFinishedSent = true;
+                res.write(
+                  `data: ${JSON.stringify({ thinkingDurationMs: Math.max(300, Date.now() - thoughtStartMs) })}\n\n`
+                );
+              }
+              res.write(`data: ${JSON.stringify({ delta: part.text })}\n\n`);
+            }
+          }
+        } else if (chunk.text) {
+          if (thoughtStartMs !== null && !thoughtFinishedSent) {
+            thoughtFinishedSent = true;
+            res.write(
+              `data: ${JSON.stringify({ thinkingDurationMs: Math.max(300, Date.now() - thoughtStartMs) })}\n\n`
+            );
+          }
+          res.write(`data: ${JSON.stringify({ delta: chunk.text })}\n\n`);
         }
+
+        // Extract Google Search grounding queries & references
+        const grounding = candidate?.groundingMetadata as
+          | {
+              webSearchQueries?: string[];
+              groundingChunks?: Array<{ web?: { uri?: string; title?: string } }>;
+              groundingSupports?: Array<{
+                segment?: { text?: string };
+                groundingChunkIndices?: number[];
+              }>;
+            }
+          | undefined;
+
+        if (grounding) {
+          if (Array.isArray(grounding.webSearchQueries) && grounding.webSearchQueries.length > 0) {
+            let addedQuery = false;
+            for (const q of grounding.webSearchQueries) {
+              const cleaned = typeof q === 'string' ? q.trim().slice(0, 160) : '';
+              if (cleaned && !seenQueries.has(cleaned)) {
+                seenQueries.add(cleaned);
+                addedQuery = true;
+              }
+            }
+            if (addedQuery) {
+              res.write(`data: ${JSON.stringify({ searchQueries: Array.from(seenQueries) })}\n\n`);
+            }
+          }
+
+          if (Array.isArray(grounding.groundingChunks) && grounding.groundingChunks.length > 0) {
+            // Map chunk index -> first supporting snippet text if provided
+            const snippetByChunkIdx = new Map<number, string>();
+            if (Array.isArray(grounding.groundingSupports)) {
+              for (const sup of grounding.groundingSupports) {
+                const text = sup.segment?.text?.trim();
+                if (!text || !Array.isArray(sup.groundingChunkIndices)) continue;
+                for (const idx of sup.groundingChunkIndices) {
+                  if (!snippetByChunkIdx.has(idx)) {
+                    snippetByChunkIdx.set(idx, text.slice(0, 180));
+                  }
+                }
+              }
+            }
+
+            let addedRef = false;
+            grounding.groundingChunks.forEach((gc, chunkIdx) => {
+              const rawUri = gc.web?.uri?.trim();
+              if (!rawUri) return;
+              try {
+                const parsedUrl = new URL(rawUri);
+                if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') return;
+                const safeUrl = parsedUrl.toString();
+                if (refByUrl.has(safeUrl)) return;
+
+                const domain = parsedUrl.hostname.replace(/^www\./, '');
+                const title = (gc.web?.title?.trim() || domain).slice(0, 140);
+                const nextIndex = refByUrl.size + 1;
+                refByUrl.set(safeUrl, {
+                  id: `ref-${nextIndex}`,
+                  index: nextIndex,
+                  title,
+                  url: safeUrl,
+                  domain,
+                  snippet: snippetByChunkIdx.get(chunkIdx),
+                });
+                addedRef = true;
+              } catch {
+                // Skip invalid URLs
+              }
+            });
+
+            if (addedRef) {
+              res.write(`data: ${JSON.stringify({ references: Array.from(refByUrl.values()) })}\n\n`);
+            }
+          }
+        }
+      }
+
+      if (thoughtStartMs !== null && !thoughtFinishedSent && !res.writableEnded) {
+        res.write(
+          `data: ${JSON.stringify({ thinkingDurationMs: Math.max(300, Date.now() - thoughtStartMs) })}\n\n`
+        );
       }
 
       if (!res.writableEnded) {
