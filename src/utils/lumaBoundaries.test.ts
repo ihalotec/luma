@@ -3,15 +3,16 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createApp, extractHtmlToolPayload } from '../../server';
 import { generateHtmlTool, streamChatCompletion, StreamInterruptedError } from '../services/api';
-import type { Attachment, ChatMessage } from '../types/chat';
+import type { Attachment, ChatMessage, CitationSupport, SearchReference } from '../types/chat';
 import {
   buildConversationContextSummary,
   completeRunningActivitySteps,
   excludeSkippedPdfs,
   finalizeActivitySteps,
+  resolveClaimCitationInsertions,
+  resolveReferencesForSupport,
   sanitizeConversationTitle,
   shouldAutoRenameThread,
-  splitCitationTokens,
   upsertActivityStep,
   validateFileForAttachment,
 } from './chatLogic';
@@ -379,7 +380,7 @@ test('auto-rename, conversation context, and activity step helpers behave determ
   assert.equal(finished?.[0].status, 'done');
 });
 
-test('POST /api/chat/title generates sanitized titles and Gemini stream emits activity, searchQueries, references, and thoughts', async (t) => {
+test('POST /api/chat/title generates sanitized titles and Gemini stream redacts private thoughts while emitting safe activity, sources, and claim supports', async (t) => {
   const previousGeminiKey = process.env.GEMINI_API_KEY;
   const app = createApp({
     geminiApiKey: 'synthetic-gemini-key',
@@ -403,6 +404,14 @@ test('POST /api/chat/title generates sanitized titles and Gemini stream emits ac
         candidates: [
           {
             content: { parts: [{ text: 'Use inline condition chips with preview.' }] },
+            groundingMetadata: {
+              groundingSupports: [
+                {
+                  segment: { text: 'Use inline condition chips with preview.' },
+                  groundingChunkIndices: [0],
+                },
+              ],
+            },
             finishReason: 'STOP',
           },
         ],
@@ -423,7 +432,7 @@ test('POST /api/chat/title generates sanitized titles and Gemini stream emits ac
   assert.ok(address && typeof address !== 'string');
   const origin = 'http://127.0.0.1:' + address.port;
 
-  // Check Gemini stream emits Perplexity-style activity, searchQueries, references, and thoughts
+  // Check Gemini stream emits Perplexity-style activity, searchQueries, references, citationSupports — NEVER raw thoughtDelta
   const streamRes = await fetch(origin + '/api/chat/stream', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -435,9 +444,13 @@ test('POST /api/chat/title generates sanitized titles and Gemini stream emits ac
   });
   const body = await streamRes.text();
   assert.match(body, /"activity":\{/);
+  assert.match(body, /"step-think"/);
+  assert.match(body, /"thinkingDurationMs":/);
   assert.match(body, /"searchQueries":\["extraction rule ui patterns"\]/);
   assert.match(body, /"references":\[.*"https:\/\/example\.com\/rules"/);
-  assert.match(body, /"thoughtDelta":"Comparing rule builder interaction patterns\."/);
+  assert.match(body, /"citationSupports":\[.*"Use inline condition chips with preview\."/);
+  assert.doesNotMatch(body, /"thoughtDelta":/);
+  assert.doesNotMatch(body, /Comparing rule builder interaction patterns\./);
   assert.match(body, /"delta":"Use inline condition chips with preview\."/);
   assert.match(body, /"done":true/);
 
@@ -633,15 +646,304 @@ test('interrupted streams mark active step interrupted (not done), never fabrica
   assert.equal(geminiIteratorClosed, true);
 });
 
-test('splitCitationTokens splits valid numeric citations and leaves unmatched brackets as plain text', () => {
-  const valid = new Set([1, 2]);
-  assert.deepEqual(splitCitationTokens('Claim A [1][2] and unverified [99].', valid), [
-    { type: 'text', value: 'Claim A ' },
-    { type: 'citation', index: 1 },
-    { type: 'citation', index: 2 },
-    { type: 'text', value: ' and unverified [99].' },
-  ]);
-  assert.deepEqual(splitCitationTokens('No citations here [3].', new Set()), [
-    { type: 'text', value: 'No citations here [3].' },
-  ]);
+test('claim citation matching maps verified claims across distinct, reordered, and merged sources while leaving unmapped [1] numbers plain', () => {
+  const refA: SearchReference = {
+    id: 'ref-1',
+    index: 1,
+    title: 'Source Alpha',
+    url: 'https://alpha.example.com/doc',
+    domain: 'alpha.example.com',
+  };
+  const refB: SearchReference = {
+    id: 'ref-2',
+    index: 2,
+    title: 'Source Beta',
+    url: 'https://beta.example.com/doc',
+    domain: 'beta.example.com',
+  };
+
+  const supports: CitationSupport[] = [
+    {
+      id: 'sup-1',
+      text: 'Alpha benchmark cuts startup latency.',
+      sourceIds: ['ref-1'],
+      sourceUrls: ['https://alpha.example.com/doc'],
+    },
+    {
+      id: 'sup-2',
+      text: 'Beta study doubles throughput.',
+      sourceIds: ['ref-2'],
+      sourceUrls: ['https://beta.example.com/doc'],
+    },
+  ];
+
+  const prose =
+    'Item [1] in this list is ordinary prose. Alpha benchmark cuts startup latency. Beta study doubles throughput.';
+
+  // 1. Two claims with distinct sources -> resolves exact offsets & ignores literal [1]
+  const insertions = resolveClaimCitationInsertions(prose, supports, [refA, refB]);
+  assert.equal(insertions.length, 2);
+  assert.equal(
+    prose.slice(0, insertions[0].offset).endsWith('Alpha benchmark cuts startup latency.'),
+    true
+  );
+  assert.deepEqual(
+    insertions[0].references.map((r) => r.id),
+    ['ref-1']
+  );
+  assert.equal(
+    prose.slice(0, insertions[1].offset).endsWith('Beta study doubles throughput.'),
+    true
+  );
+  assert.deepEqual(
+    insertions[1].references.map((r) => r.id),
+    ['ref-2']
+  );
+
+  // 2. Reordered sources (both array order AND display index flipped) -> claim still resolves to exact URL/ID
+  const reorderedRefs: SearchReference[] = [
+    { ...refB, index: 1 },
+    { ...refA, index: 2 },
+  ];
+  const reorderedInsertions = resolveClaimCitationInsertions(prose, supports, reorderedRefs);
+  assert.equal(reorderedInsertions.length, 2);
+  assert.equal(reorderedInsertions[0].references[0].url, 'https://alpha.example.com/doc');
+  assert.equal(reorderedInsertions[0].references[0].index, 2);
+  assert.equal(reorderedInsertions[1].references[0].url, 'https://beta.example.com/doc');
+  assert.equal(reorderedInsertions[1].references[0].index, 1);
+
+  // 3. Fallback resolution by normalized URL when IDs differ after deduplication
+  assert.deepEqual(
+    resolveReferencesForSupport(
+      {
+        id: 'sup-url',
+        text: 'Claim',
+        sourceIds: ['old-merged-id'],
+        sourceUrls: ['https://alpha.example.com/doc'],
+      },
+      reorderedRefs
+    ).map((r) => r.url),
+    ['https://alpha.example.com/doc']
+  );
+
+  // 4. Unmapped response (e.g. Luna citations list without groundingSupports) -> zero inline citation buttons
+  assert.deepEqual(
+    resolveClaimCitationInsertions('Plain answer [1] citing [2] manually.', undefined, [refA, refB]),
+    []
+  );
+  assert.deepEqual(
+    resolveClaimCitationInsertions('Plain answer [1] citing [2] manually.', [], [refA, refB]),
+    []
+  );
+});
+
+test('Gemini groundingSupports merges duplicate chunk URLs and slices UTF-8 byte offsets without text field', async (t) => {
+  const previousGeminiKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = 'synthetic-gemini-key';
+
+  const answerText = 'Café speed improves. Beta keeps stability.';
+  const seg1 = 'Café speed improves.';
+  const seg2 = 'Beta keeps stability.';
+  const utf8Bytes = Buffer.from(answerText, 'utf8');
+  const start2 = utf8Bytes.indexOf(seg2);
+  const end2 = start2 + Buffer.byteLength(seg2, 'utf8');
+
+  const app = createApp({
+    geminiApiKey: 'synthetic-gemini-key',
+    geminiStreamOverride: async function* () {
+      yield {
+        candidates: [
+          {
+            content: { parts: [{ text: answerText }] },
+            groundingMetadata: {
+              webSearchQueries: ['café latency'],
+              groundingChunks: [
+                { web: { uri: 'https://dup.example.com/guide', title: 'Guide Primary' } },
+                { web: { uri: 'https://beta.example.com/report', title: 'Beta Report' } },
+                { web: { uri: 'https://dup.example.com/guide', title: 'Guide Duplicate' } },
+              ],
+              groundingSupports: [
+                {
+                  segment: { text: seg1 },
+                  groundingChunkIndices: [0, 2],
+                },
+                {
+                  segment: { startIndex: start2, endIndex: end2, partIndex: 0 },
+                  groundingChunkIndices: [1],
+                },
+              ],
+            },
+            finishReason: 'STOP',
+          },
+        ],
+      };
+    },
+  });
+
+  const server = app.listen(0, '127.0.0.1');
+  t.after(() => {
+    if (previousGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = previousGeminiKey;
+    return new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve()))
+    );
+  });
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+
+  const res = await fetch(`http://127.0.0.1:${address.port}/api/chat/stream`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: 'gemini', messages: [{ role: 'user', content: 'compare' }] }),
+  });
+  const body = await res.text();
+  const frames = body
+    .split('\n\n')
+    .filter((f) => f.startsWith('data: '))
+    .map((f) => JSON.parse(f.slice(6)) as { references?: SearchReference[]; citationSupports?: CitationSupport[] });
+
+  const finalRefs = [...frames].reverse().find((f) => Array.isArray(f.references))?.references ?? [];
+  const finalSupports =
+    [...frames].reverse().find((f) => Array.isArray(f.citationSupports))?.citationSupports ?? [];
+
+  assert.equal(finalRefs.length, 2, 'Duplicate URL in groundingChunks must merge into 2 unique references');
+  assert.equal(finalSupports.length, 2);
+  assert.equal(finalSupports[0].text, seg1);
+  assert.deepEqual(finalSupports[0].sourceIds, [finalRefs[0].id]);
+  assert.equal(finalSupports[1].text, seg2);
+  assert.deepEqual(finalSupports[1].sourceIds, [finalRefs[1].id]);
+});
+
+test('Luna SSE and JSON fallback redact split <think> tags and reasoning fields while preserving activity status and answer', async (t) => {
+  const previousKey = process.env.LLM_API_KEY;
+  const previousUrl = process.env.LLM_BASE_URL;
+  const nativeFetch = globalThis.fetch;
+
+  let mode: 'sse' | 'json' = 'sse';
+  const app = createApp();
+  const server = app.listen(0, '127.0.0.1');
+
+  t.after(() => {
+    globalThis.fetch = nativeFetch;
+    if (previousKey === undefined) delete process.env.LLM_API_KEY;
+    else process.env.LLM_API_KEY = previousKey;
+    if (previousUrl === undefined) delete process.env.LLM_BASE_URL;
+    else process.env.LLM_BASE_URL = previousUrl;
+    return new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve()))
+    );
+  });
+
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const origin = `http://127.0.0.1:${address.port}`;
+
+  process.env.LLM_API_KEY = 'synthetic-luna-key';
+  process.env.LLM_BASE_URL = 'https://luma-fixture.invalid/v1';
+
+  globalThis.fetch = (async (url: string | URL | Request) => {
+    if (url === 'https://luma-fixture.invalid/v1/models') {
+      return Response.json({ data: [{ id: 'luna' }] });
+    }
+    if (mode === 'json') {
+      return Response.json({
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {
+              reasoning_content: 'SECRET_JSON_REASONING',
+              content: '<think>SECRET_JSON_THINK_TAG</think>Public JSON answer.',
+            },
+          },
+        ],
+      });
+    }
+    const streamBody =
+      'data: ' + JSON.stringify({ choices: [{ delta: { reasoning_content: 'SECRET_DELTA_REASONING' } }] }) + '\n\n' +
+      'data: ' + JSON.stringify({ choices: [{ delta: { content: 'Before <thi' } }] }) + '\n\n' +
+      'data: ' + JSON.stringify({ choices: [{ delta: { content: 'nk>SECRET_SPLIT_TAG' } }] }) + '\n\n' +
+      'data: ' + JSON.stringify({ choices: [{ delta: { content: '</thi' } }] }) + '\n\n' +
+      'data: ' + JSON.stringify({ choices: [{ delta: { content: 'nk> After.' } }] }) + '\n\n' +
+      'data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + '\n\n' +
+      'data: [DONE]\n\n';
+    return new Response(streamBody, { headers: { 'Content-Type': 'text/event-stream' } });
+  }) as unknown as typeof fetch;
+
+  const sseRes = await nativeFetch(`${origin}/api/chat/stream`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ messages: [{ role: 'user', content: 'test' }] }),
+  });
+  const sseText = await sseRes.text();
+  assert.doesNotMatch(sseText, /"thoughtDelta":/);
+  assert.doesNotMatch(sseText, /SECRET_DELTA_REASONING|SECRET_SPLIT_TAG/);
+  assert.doesNotMatch(sseText, /<think>|<\/think>/i);
+  assert.match(sseText, /"step-think"/);
+  assert.match(sseText, /"step-write"/);
+  const sseAnswer = sseText
+    .split('\n\n')
+    .filter((f) => f.startsWith('data: '))
+    .map((f) => (JSON.parse(f.slice(6)) as { delta?: string }).delta ?? '')
+    .join('');
+  assert.equal(sseAnswer, 'Before  After.');
+  assert.match(sseText, /"done":true/);
+
+  mode = 'json';
+  const jsonRes = await nativeFetch(`${origin}/api/chat/stream`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ messages: [{ role: 'user', content: 'test json' }] }),
+  });
+  const jsonText = await jsonRes.text();
+  assert.doesNotMatch(jsonText, /"thoughtDelta":/);
+  assert.doesNotMatch(jsonText, /SECRET_JSON_REASONING|SECRET_JSON_THINK_TAG/);
+  assert.match(jsonText, /"delta":"Public JSON answer\."/);
+  assert.match(jsonText, /"done":true/);
+});
+
+test('explicit upstream timeout aborts idle provider and surfaces clear error status', async (t) => {
+  const previousGeminiKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = 'synthetic-gemini-key';
+  let abortFired = false;
+
+  const app = createApp({
+    geminiApiKey: 'synthetic-gemini-key',
+    upstreamTimeoutMs: 120,
+    geminiStreamOverride: ({ abortSignal }) => {
+      abortSignal?.addEventListener('abort', () => {
+        abortFired = true;
+      });
+      return (async function* () {
+        yield* [];
+        await new Promise<void>((resolve) => {
+          abortSignal?.addEventListener('abort', () => resolve(), { once: true });
+        });
+      })();
+    },
+  });
+
+  const server = app.listen(0, '127.0.0.1');
+  t.after(() => {
+    if (previousGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = previousGeminiKey;
+    return new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve()))
+    );
+  });
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+
+  const res = await fetch(`http://127.0.0.1:${address.port}/api/chat/stream`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: 'gemini', messages: [{ role: 'user', content: 'hang' }] }),
+  });
+  const text = await res.text();
+  assert.equal(abortFired, true);
+  assert.match(text, /did not send data within/i);
+  assert.match(text, /"status":"failed"/);
+  assert.doesNotMatch(text, /"done":true/);
 });

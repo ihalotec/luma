@@ -1,9 +1,12 @@
-import { Children, cloneElement, isValidElement, useMemo, useState, type ReactNode } from 'react';
+import { cloneElement, isValidElement, useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Check, Code2, Copy, Maximize2, WrapText, X } from 'lucide-react';
-import type { SearchReference } from '../types/chat';
-import { splitCitationTokens } from '../utils/chatLogic';
+import type { CitationSupport, SearchReference } from '../types/chat';
+import {
+  resolveClaimCitationInsertions,
+  type ClaimCitationInsertion,
+} from '../utils/chatLogic';
 import {
   parseRichVisualSpec,
   RICH_BLOCK_LANGUAGES,
@@ -14,6 +17,7 @@ interface MarkdownRendererProps {
   content: string;
   className?: string;
   references?: SearchReference[];
+  citationSupports?: CitationSupport[];
   onSelectCitation?: (ref: SearchReference, index: number) => void;
 }
 
@@ -28,57 +32,121 @@ function isSafeHref(href?: string): boolean {
   );
 }
 
-function renderWithCitations(
+function flattenReactText(node: ReactNode): string {
+  if (typeof node === 'string' || typeof node === 'number') {
+    return String(node);
+  }
+  if (Array.isArray(node)) {
+    return node.map(flattenReactText).join('');
+  }
+  if (isValidElement<{ children?: ReactNode }>(node) && node.props?.children !== undefined) {
+    return flattenReactText(node.props.children);
+  }
+  return '';
+}
+
+function renderCitationButtons(
+  refs: SearchReference[],
+  keyPrefix: string,
+  onSelectCitation: (ref: SearchReference, index: number) => void
+): ReactNode[] {
+  return refs.map((ref) => (
+    <button
+      key={`${keyPrefix}-${ref.id}`}
+      type="button"
+      data-source-id={ref.id}
+      onClick={() => onSelectCitation(ref, ref.index)}
+      aria-label={`Source ${ref.index}: ${ref.title}`}
+      title={`${ref.title} (${ref.domain})`}
+      className="mx-0.5 inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-md border border-teal-700/25 bg-teal-50 px-1 align-baseline font-mono text-[10.5px] font-semibold leading-none text-teal-800 tabular-nums transition-colors hover:border-teal-700 hover:bg-teal-100 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-teal-700 dark:border-teal-400/30 dark:bg-teal-950/60 dark:text-teal-300 dark:hover:border-teal-400 dark:hover:bg-teal-900/60"
+    >
+      {ref.index}
+    </button>
+  ));
+}
+
+function renderWithClaimCitations(
   children: ReactNode,
-  refByIndex: Map<number, SearchReference>,
-  validIndices: ReadonlySet<number>,
+  citationSupports: CitationSupport[] | undefined,
+  references: SearchReference[] | undefined,
   onSelectCitation?: (ref: SearchReference, index: number) => void
 ): ReactNode {
-  if (!onSelectCitation || validIndices.size === 0) return children;
+  if (!onSelectCitation || !citationSupports || citationSupports.length === 0 || !references || references.length === 0) {
+    return children;
+  }
 
-  return Children.map(children, (child, childIdx) => {
-    if (typeof child === 'string') {
-      const tokens = splitCitationTokens(child, validIndices);
-      if (tokens.length === 1 && tokens[0].type === 'text') {
-        return child;
+  const plainText = flattenReactText(children);
+  const insertions = resolveClaimCitationInsertions(plainText, citationSupports, references);
+  if (insertions.length === 0) {
+    return children;
+  }
+
+  let cursor = 0;
+  let nextIdx = 0;
+
+  const consumeDueAtOrBefore = (limit: number, keyPrefix: string): ReactNode[] => {
+    const chips: ReactNode[] = [];
+    while (nextIdx < insertions.length && insertions[nextIdx].offset <= limit) {
+      const ins: ClaimCitationInsertion = insertions[nextIdx];
+      chips.push(...renderCitationButtons(ins.references, `${keyPrefix}-ins${nextIdx}`, onSelectCitation));
+      nextIdx += 1;
+    }
+    return chips;
+  };
+
+  const walk = (node: ReactNode, keyPrefix: string): ReactNode => {
+    if (typeof node === 'string' || typeof node === 'number') {
+      const text = String(node);
+      const start = cursor;
+      const end = start + text.length;
+      cursor = end;
+
+      if (nextIdx >= insertions.length || insertions[nextIdx].offset > end) {
+        return node;
       }
-      return tokens.map((tok, tokIdx) => {
-        if (tok.type === 'text') {
-          return tok.value;
+
+      const out: ReactNode[] = [];
+      let localPos = 0;
+
+      while (nextIdx < insertions.length && insertions[nextIdx].offset <= end) {
+        const ins = insertions[nextIdx];
+        const rel = Math.max(localPos, Math.min(text.length, ins.offset - start));
+        if (rel > localPos) {
+          out.push(text.slice(localPos, rel));
         }
-        const ref = refByIndex.get(tok.index);
-        if (!ref) return `[${tok.index}]`;
-        return (
-          <button
-            key={`cit-${childIdx}-${tokIdx}-${tok.index}`}
-            type="button"
-            onClick={() => onSelectCitation(ref, tok.index)}
-            aria-label={`Source ${tok.index}: ${ref.title}`}
-            title={`${ref.title} (${ref.domain})`}
-            className="mx-0.5 inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-md border border-teal-700/25 bg-teal-50 px-1 align-baseline font-mono text-[10.5px] font-semibold leading-none text-teal-800 tabular-nums transition-colors hover:border-teal-700 hover:bg-teal-100 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-teal-700 dark:border-teal-400/30 dark:bg-teal-950/60 dark:text-teal-300 dark:hover:border-teal-400 dark:hover:bg-teal-900/60"
-          >
-            {tok.index}
-          </button>
-        );
-      });
+        out.push(...renderCitationButtons(ins.references, `${keyPrefix}-ins${nextIdx}`, onSelectCitation));
+        localPos = rel;
+        nextIdx += 1;
+      }
+
+      if (localPos < text.length) {
+        out.push(text.slice(localPos));
+      }
+      return out.length === 1 ? out[0] : out;
     }
 
-    if (isValidElement<{ children?: ReactNode }>(child)) {
-      // Never transform inside links or inline code
-      if (child.type === 'a' || child.type === 'code' || child.type === 'pre') {
-        return child;
+    if (Array.isArray(node)) {
+      return node.map((item, idx) => walk(item, `${keyPrefix}-${idx}`));
+    }
+
+    if (isValidElement<{ children?: ReactNode }>(node)) {
+      // Never inject buttons inside links or code blocks; if an insertion offset ends inside/at them, place after
+      if (node.type === 'a' || node.type === 'code' || node.type === 'pre') {
+        const innerLen = node.props?.children !== undefined ? flattenReactText(node.props.children).length : 0;
+        cursor += innerLen;
+        const trailingChips = consumeDueAtOrBefore(cursor, keyPrefix);
+        return trailingChips.length > 0 ? [node, ...trailingChips] : node;
       }
-      if (child.props && 'children' in child.props && child.props.children !== undefined) {
-        return cloneElement(
-          child,
-          undefined,
-          renderWithCitations(child.props.children, refByIndex, validIndices, onSelectCitation)
-        );
+
+      if (node.props && 'children' in node.props && node.props.children !== undefined) {
+        return cloneElement(node, undefined, walk(node.props.children, `${keyPrefix}-el`));
       }
     }
 
-    return child;
-  });
+    return node;
+  };
+
+  return walk(children, 'root');
 }
 
 function CodeBlock({ language, code }: { language: string; code: string }) {
@@ -207,18 +275,11 @@ export function MarkdownRenderer({
   content,
   className = '',
   references = [],
+  citationSupports = [],
   onSelectCitation,
 }: MarkdownRendererProps) {
-  const { refByIndex, validIndices } = useMemo(() => {
-    const map = new Map<number, SearchReference>();
-    for (const ref of references) {
-      map.set(ref.index, ref);
-    }
-    return { refByIndex: map, validIndices: new Set(map.keys()) };
-  }, [references]);
-
   const withCitations = (children: ReactNode) =>
-    renderWithCitations(children, refByIndex, validIndices, onSelectCitation);
+    renderWithClaimCitations(children, citationSupports, references, onSelectCitation);
 
   return (
     <div className={`luma-prose ${className}`}>

@@ -285,7 +285,7 @@ test('browser E2E on Elysia 2 + Bun: Activity & Sources, citations/mobile drawer
   let stopGateRelease: (() => void) | null = null;
 
   const lunaQueue: ScriptedLunaTurn[] = [
-    // Turn L1: Luna normal answer WITHOUT web search (verifies no fabricated research step or private reasoning)
+    // Turn L1: Luna normal answer WITHOUT web search, with split <think> tags & reasoning_content (verifies redaction & no fabricated research)
     {
       name: 'luna-no-search',
       handle: (_req, res) => {
@@ -296,11 +296,48 @@ test('browser E2E on Elysia 2 + Bun: Activity & Sources, citations/mobile drawer
         });
         res.write(
           sseFrame({
+            choices: [{ delta: { reasoning_content: 'PRIVATE_LUNA_REASONING_FIELD' } }],
+          })
+        );
+        res.write(
+          sseFrame({
+            choices: [{ delta: { content: 'Luna <thi' } }],
+          })
+        );
+        res.write(
+          sseFrame({
+            choices: [{ delta: { content: 'nk>PRIVATE_LUNA_SPLIT_REASONING</thi' } }],
+          })
+        );
+        res.write(
+          sseFrame({
+            choices: [{ delta: { content: 'nk>direct answer without web search.' } }],
+          })
+        );
+        res.write(sseFrame({ choices: [{ delta: {}, finish_reason: 'stop' }] }));
+        res.write('data: [DONE]\n\n');
+        res.end();
+      },
+    },
+    // Turn L1b: Luna response WITH unmapped citations array and literal [1] prose (must show Sources box, NO clickable inline [1])
+    {
+      name: 'luna-unmapped-citations',
+      handle: (_req, res) => {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+        });
+        res.write(
+          sseFrame({
+            citations: [
+              'https://luna-unmapped.example.org/one',
+              'https://luna-unmapped.example.org/two',
+            ],
             choices: [
               {
                 delta: {
-                  content:
-                    '<think>PRIVATE_LUNA_REASONING_SHOULD_NOT_RENDER</think>Luna direct answer without web search.',
+                  content: 'Luna mentions item [1] and item [2] without claim mapping.',
                 },
               },
             ],
@@ -405,7 +442,7 @@ test('browser E2E on Elysia 2 + Bun: Activity & Sources, citations/mobile drawer
   ];
 
   const geminiQueue: ScriptedGeminiTurn[] = [
-    // Turn G1: Gemini answer WITH search queries, references, inline citations, and thought part
+    // Turn G1: Gemini answer WITH search queries, duplicate URL chunks, groundingSupports claim mappings, literal [1], and thought part
     {
       name: 'gemini-with-search',
       handle: (_req, res) => {
@@ -422,6 +459,7 @@ test('browser E2E on Elysia 2 + Bun: Activity & Sources, citations/mobile drawer
                   groundingChunks: [
                     { web: { uri: 'https://example.com/elysia-docs', title: 'Elysia 2 Docs' } },
                     { web: { uri: 'https://example.org/citation-ux', title: 'Citation Drawer UX' } },
+                    { web: { uri: 'https://example.com/elysia-docs', title: 'Elysia 2 Docs Mirror' } },
                   ],
                 },
                 content: {
@@ -438,7 +476,19 @@ test('browser E2E on Elysia 2 + Bun: Activity & Sources, citations/mobile drawer
                 content: {
                   parts: [
                     {
-                      text: 'Gemini answer with grounded citations [1] and drawer link [2].',
+                      text: 'Note [1] in plain prose stays unclickable. Elysia 2 serves native Bun streams. Accessible drawers keep mobile sources readable.',
+                    },
+                  ],
+                },
+                groundingMetadata: {
+                  groundingSupports: [
+                    {
+                      segment: { text: 'Elysia 2 serves native Bun streams.' },
+                      groundingChunkIndices: [0, 2],
+                    },
+                    {
+                      segment: { text: 'Accessible drawers keep mobile sources readable.' },
+                      groundingChunkIndices: [1],
                     },
                   ],
                 },
@@ -537,58 +587,105 @@ test('browser E2E on Elysia 2 + Bun: Activity & Sources, citations/mobile drawer
       if (/searching|web search|researching/i.test(firstPanelText)) {
         throw new Error('Must not invent search steps when provider returned none: ' + firstPanelText);
       }
-      if (/PRIVATE_LUNA_REASONING_SHOULD_NOT_RENDER|Reasoning notes/i.test(await firstArticle.innerText())) {
-        throw new Error('Private reasoning trace leaked into UI');
+      const firstArticleText = await firstArticle.innerText();
+      if (/PRIVATE_LUNA_SPLIT_REASONING|PRIVATE_LUNA_REASONING_FIELD|Reasoning notes/i.test(firstArticleText)) {
+        throw new Error('Private Luna reasoning trace leaked into UI: ' + firstArticleText);
+      }
+
+      // Turn L1b: Luna response WITH unmapped citations URLs & literal [1] prose (must render Sources box, ZERO inline citation buttons)
+      await input.fill('Luna unmapped citations turn');
+      await input.press('Enter');
+      const unmappedArticle = page.locator('main article').nth(1);
+      await unmappedArticle.getByText('Luna mentions item [1] and item [2] without claim mapping.').waitFor({ state: 'visible', timeout: 15000 });
+      await unmappedArticle.getByRole('button', { name: 'Copy response' }).waitFor({ state: 'visible', timeout: 10000 });
+      const unmappedProseButtons = await unmappedArticle.locator('.luma-prose button').count();
+      if (unmappedProseButtons !== 0) {
+        throw new Error('Unmapped Luna citations must NOT create clickable inline citation buttons, found ' + unmappedProseButtons);
+      }
+      if ((await unmappedArticle.getByText('Sources (2)').count()) === 0) {
+        throw new Error('Expected Sources (2) card header for unmapped Luna URLs');
       }
 
       // Switch model to Gemini in same thread
       await page.getByRole('button', { name: /Model luna/i }).click();
       await page.getByRole('menuitemradio', { name: /Gemini/i }).click();
 
-      await input.fill('Second question for Gemini with sources');
+      await input.fill('Second question for Gemini with grounded claim sources');
       await input.press('Enter');
 
-      const secondArticle = page.locator('main article').nth(1);
-      await secondArticle.getByText(/Gemini answer with grounded citations/).waitFor({ state: 'visible', timeout: 15000 });
-      await secondArticle.getByRole('button', { name: 'Copy response' }).waitFor({ state: 'visible', timeout: 10000 });
+      const geminiArticle = page.locator('main article').nth(2);
+      await geminiArticle.getByText(/Elysia 2 serves native Bun streams\./).waitFor({ state: 'visible', timeout: 15000 });
+      await geminiArticle.getByRole('button', { name: 'Copy response' }).waitFor({ state: 'visible', timeout: 10000 });
 
-      // Activity 1 must still be expanded independently, Activity 2 starts collapsed
+      // Verify duplicate chunk URL was merged into 2 unique Sources (not 3)
+      if ((await geminiArticle.getByText('Sources (2)').count()) === 0) {
+        throw new Error('Expected duplicate URL in groundingChunks to merge into Sources (2)');
+      }
+
+      // Verify ONLY the 2 grounded claims get clickable inline buttons (plain [1] stays unclickable text)
+      const geminiProseButtons = geminiArticle.locator('.luma-prose button');
+      if ((await geminiProseButtons.count()) !== 2) {
+        throw new Error('Expected exactly 2 grounded inline citation buttons, got ' + (await geminiProseButtons.count()));
+      }
+
+      // Activity 1 must still be expanded independently, Gemini Activity starts collapsed
       if ((await firstToggle.getAttribute('aria-expanded')) !== 'true') {
-        throw new Error('Activity 1 was auto-collapsed when Activity 2 streamed');
+        throw new Error('Activity 1 was auto-collapsed when Gemini streamed');
       }
-      const secondToggle = secondArticle.locator('button[aria-controls^="activity-panel-"]');
+      const secondToggle = geminiArticle.locator('button[aria-controls^="activity-panel-"]');
       if ((await secondToggle.getAttribute('aria-expanded')) !== 'false') {
-        throw new Error('Activity 2 should start collapsed independently of Activity 1');
+        throw new Error('Gemini Activity should start collapsed independently of Activity 1');
       }
 
-      // Expand Activity 2 AFTER completion and verify provider queries & zero private thoughts
+      // Expand Gemini Activity AFTER completion and verify provider queries & zero private thoughts
       await secondToggle.click();
-      const secondPanelText = await secondArticle.locator('[role="region"][aria-label="Answer activity timeline"]').innerText();
+      const secondPanelText = await geminiArticle.locator('[role="region"][aria-label="Answer activity timeline"]').innerText();
       if (!secondPanelText.includes('elysia 2 bun streaming') || !secondPanelText.includes('perplexity citations ux')) {
-        throw new Error('Expected provider queries in Activity 2 timeline: ' + secondPanelText);
+        throw new Error('Expected provider queries in Gemini Activity timeline: ' + secondPanelText);
       }
       const pageBody = await page.locator('body').innerText();
-      if (pageBody.includes('PRIVATE_GEMINI_THOUGHT_MUST_NOT_LEAK') || pageBody.includes('Reasoning notes')) {
-        throw new Error('Private Gemini thought leaked to DOM');
+      if (
+        pageBody.includes('PRIVATE_GEMINI_THOUGHT_MUST_NOT_LEAK') ||
+        pageBody.includes('PRIVATE_LUNA_SPLIT_REASONING') ||
+        pageBody.includes('PRIVATE_LUNA_REASONING_FIELD') ||
+        pageBody.includes('Reasoning notes')
+      ) {
+        throw new Error('Private reasoning leaked to DOM');
+      }
+      const storedHistory = await page.evaluate(() => window.localStorage.getItem('luma_workspace_threads_v2') || '');
+      if (
+        storedHistory.includes('PRIVATE_GEMINI_THOUGHT_MUST_NOT_LEAK') ||
+        storedHistory.includes('PRIVATE_LUNA_SPLIT_REASONING') ||
+        storedHistory.includes('PRIVATE_LUNA_REASONING_FIELD') ||
+        /"thinking"\s*:/.test(storedHistory)
+      ) {
+        throw new Error('Private reasoning leaked into persisted localStorage history');
       }
 
-      // Desktop inline citation [1] -> right <aside aria-label="Sources">
-      await secondArticle.getByRole('button', { name: 'Source 1' }).click();
+      // Desktop claim citation #1 -> right <aside aria-label="Sources"> highlights ref-1 (Elysia 2 Docs)
+      await geminiProseButtons.nth(0).click();
       const desktopAside = page.locator('aside[aria-label="Sources"]');
       await desktopAside.waitFor({ state: 'visible', timeout: 5000 });
-      const highlighted = desktopAside.locator('li[data-source-id="ref-1"][aria-current="true"]');
-      await highlighted.waitFor({ state: 'visible', timeout: 5000 });
+      const highlighted1 = desktopAside.locator('li[data-source-id="ref-1"][aria-current="true"]');
+      await highlighted1.waitFor({ state: 'visible', timeout: 5000 });
+      if (!(await highlighted1.innerText()).includes('Elysia 2 Docs')) {
+        throw new Error('Expected claim 1 click to highlight Elysia 2 Docs');
+      }
       await desktopAside.getByRole('button', { name: 'Close sources panel' }).click();
       await desktopAside.waitFor({ state: 'hidden', timeout: 5000 });
 
-      // Mobile viewport citation [2] -> accessible dialog drawer
+      // Mobile viewport claim citation #2 -> accessible dialog drawer highlights ref-2 (Citation Drawer UX)
       await page.keyboard.press('Control+b');
       await page.keyboard.press('Control+b');
       await page.setViewportSize({ width: 390, height: 844 });
-      await secondArticle.getByRole('button', { name: 'Source 2' }).click();
+      await geminiProseButtons.nth(1).click();
       const mobileDrawer = page.getByRole('dialog', { name: 'Sources' });
       await mobileDrawer.waitFor({ state: 'visible', timeout: 5000 });
-      await mobileDrawer.locator('li[data-source-id="ref-2"][aria-current="true"]').waitFor({ state: 'visible', timeout: 5000 });
+      const highlighted2 = mobileDrawer.locator('li[data-source-id="ref-2"][aria-current="true"]');
+      await highlighted2.waitFor({ state: 'visible', timeout: 5000 });
+      if (!(await highlighted2.innerText()).includes('Citation Drawer UX')) {
+        throw new Error('Expected claim 2 click to highlight Citation Drawer UX');
+      }
       await page.keyboard.press('Escape');
       await mobileDrawer.waitFor({ state: 'hidden', timeout: 5000 });
       await page.setViewportSize({ width: 1440, height: 900 });
@@ -599,7 +696,7 @@ test('browser E2E on Elysia 2 + Bun: Activity & Sources, citations/mobile drawer
   assert.equal(
     upstream.getTitleCalls().length,
     1,
-    'Persistent 2-turn conversation should call /api/chat/title only once on turn 1'
+    'Persistent multi-turn conversation should call /api/chat/title only once on turn 1'
   );
 
   // 2. Verify sidebar auto-renamed thread 1, then test Gemini Stop mid-stream + upstream abort
@@ -612,20 +709,20 @@ test('browser E2E on Elysia 2 + Bun: Activity & Sources, citations/mobile drawer
       await input.fill('Slow Gemini stream to stop');
       await input.press('Enter');
 
-      const thirdArticle = page.locator('main article').nth(2);
-      await thirdArticle.getByText('Partial Gemini streaming text...').waitFor({ state: 'visible', timeout: 15000 });
+      const fourthArticle = page.locator('main article').nth(3);
+      await fourthArticle.getByText('Partial Gemini streaming text...').waitFor({ state: 'visible', timeout: 15000 });
       await page.getByRole('button', { name: 'Stop generating' }).click();
 
-      const stoppedStatus = thirdArticle.getByRole('status');
+      const stoppedStatus = fourthArticle.getByRole('status');
       await stoppedStatus.waitFor({ state: 'visible', timeout: 10000 });
       if (!(await stoppedStatus.innerText()).includes('Response stopped')) {
         throw new Error('Expected Response stopped status');
       }
 
       // Expand stopped activity timeline: active step must be stopped, never done
-      const toggle = thirdArticle.locator('button[aria-controls^="activity-panel-"]');
+      const toggle = fourthArticle.locator('button[aria-controls^="activity-panel-"]');
       await toggle.click();
-      const stoppedSteps = await thirdArticle.locator('[data-step-status="stopped"]').count();
+      const stoppedSteps = await fourthArticle.locator('[data-step-status="stopped"]').count();
       if (stoppedSteps === 0) {
         throw new Error('Expected at least one step with data-step-status="stopped"');
       }

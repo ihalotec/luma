@@ -12,6 +12,69 @@ import type {
 export const DEFAULT_LLM_BASE_URL = 'https://dashboard.ccs.halotec.my.id/v1';
 export const LOCKED_MODEL = 'luna';
 export const GEMINI_MODEL = 'gemini-4-hydrogen';
+export const SSE_IDLE_TIMEOUT_SECONDS = 120;
+export const DEFAULT_UPSTREAM_TIMEOUT_MS = 110_000;
+
+export function getUpstreamTimeoutMs(options?: CreateAppOptions): number {
+  const fromOpt = options?.upstreamTimeoutMs;
+  if (typeof fromOpt === 'number' && Number.isFinite(fromOpt) && fromOpt > 0) {
+    return Math.floor(fromOpt);
+  }
+  const fromEnv = Number(process.env.UPSTREAM_TIMEOUT_MS);
+  if (Number.isFinite(fromEnv) && fromEnv > 0) {
+    return Math.floor(fromEnv);
+  }
+  return DEFAULT_UPSTREAM_TIMEOUT_MS;
+}
+
+export function createUpstreamWatchdog(timeoutMs: number) {
+  const controller = new AbortController();
+  let timedOut = false;
+  let clientAborted = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const arm = () => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (controller.signal.aborted) return;
+      timedOut = true;
+      const err = new Error(
+        `Model provider did not send data within ${Math.round(timeoutMs / 1000)}s.`
+      ) as Error & { statusCode?: number };
+      err.statusCode = 504;
+      controller.abort(err);
+    }, timeoutMs);
+  };
+
+  arm();
+
+  return {
+    signal: controller.signal,
+    touch: () => {
+      if (!controller.signal.aborted) {
+        arm();
+      }
+    },
+    abortFromClient: () => {
+      clientAborted = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (!controller.signal.aborted) {
+        controller.abort();
+      }
+    },
+    dispose: () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    },
+    isTimedOut: () => timedOut,
+    isClientAborted: () => clientAborted,
+  };
+}
 
 export const PDF_NOT_SUPPORTED =
   'PDF attachments cannot be read by the configured chat provider. Remove the PDF and attach its text as TXT or Markdown, or start a new chat without it.';

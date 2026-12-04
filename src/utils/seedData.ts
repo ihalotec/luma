@@ -120,7 +120,6 @@ export function createLongSampleThread(now: number = Date.now()): ChatThread {
         role: 'assistant',
         toolMode: 'chat',
         thinkingDurationMs: 4200,
-        thinking: `1. Fleet scale is 10k–50k consumer IoT units, so ~833 writes/sec at 1-minute cadence — well below Kafka territory.\n2. Separate hot state (current PM2.5 + fan mode) from cold time-series history (30-day charts) so companion app opens stay sub-50ms.\n3. Compare MQTT + SSE against full bidirectional WebSockets: SSE simplifies mobile reconnects and load-balancer draining.\n4. Structure the rollout as a clean phased architecture diagram so firmware and backend teams share one mental model.`,
         searchQueries: [
           'IoT MQTT telemetry ingestion architecture PostgreSQL Redis',
           'Server-Sent Events vs WebSockets companion app live updates',
@@ -246,7 +245,6 @@ export function createLongSampleThread(now: number = Date.now()): ChatThread {
         role: 'assistant',
         toolMode: 'chat',
         thinkingDurationMs: 2800,
-        thinking: `1. Flash/SRAM budget on consumer MCUs is tight; 720 samples × ~32 bytes binary struct = ~23 KB, which fits comfortably in a fixed ring buffer.\n2. Reconnect storm prevention requires randomized backoff jitter (2–15s) plus batched idempotent flush.\n3. In the companion app UI, avoid loud red disconnect banners for brief 3 AM router reboots—use a calm sync caption and clickable inspection wireframe.`,
         content: `Home routers reboot at 3:00 AM more often than teams expect. Treat intermittent connectivity as normal operation on both firmware and UI:
 
 - **Ring Buffer in Flash/SRAM**: Store the last **720 samples** (12 hours at 1-minute cadence) in a fixed-size circular buffer (~24 KB total).
@@ -317,7 +315,6 @@ Here is an interactive wireframe of the companion app room screen showing calm o
         role: 'assistant',
         toolMode: 'chat',
         thinkingDurationMs: 3600,
-        thinking: `1. Calculate write volume: 50,000 devices × 1 sample/min = 833 rows/sec ≈ 72M rows/day.\n2. Score plain Postgres partitions, TimescaleDB, and ClickHouse across operational simplicity, write throughput, storage compression, relational joins, and team velocity.\n3. Provide an interactive decision matrix so the engineering lead can shift criterion weights live and verify whether TimescaleDB stays #1.`,
         searchQueries: [
           'TimescaleDB compression ratio IoT telemetry benchmarks',
           'PostgreSQL declarative partitioning vs ClickHouse operational overhead',
@@ -489,7 +486,6 @@ Always cap \`samples\` to at most 100 items per request and reject payloads olde
         role: 'assistant',
         toolMode: 'chat',
         thinkingDurationMs: 2400,
-        thinking: `1. 30 days × 1,440 readings/day = 43,200 points — sending raw JSON + rendering SVG path nodes stalls mobile browsers for >600ms.\n2. Compare median end-to-end load & render latency across raw Postgres scans, LTTB server downsampling, continuous aggregates, and cached hourly rollups.\n3. Present the measured benchmark distribution cleanly as a horizontal bar chart.`,
         searchQueries: [
           'LTTB time series downsampling algorithm chart performance',
           'TimescaleDB continuous aggregates query latency benchmark',

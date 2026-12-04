@@ -134,6 +134,15 @@ export interface SearchReference {
   snippet?: string;
 }
 
+export interface CitationSupport {
+  id: string;
+  text: string;
+  sourceIds: string[];
+  sourceUrls?: string[];
+  startIndex?: number;
+  endIndex?: number;
+}
+
 export type ActivityStepKind = 'analyze' | 'skills' | 'research' | 'think' | 'tool' | 'write';
 
 export type ActivityStepStatus = 'running' | 'done' | 'stopped' | 'interrupted' | 'failed';
@@ -158,10 +167,10 @@ export interface ChatMessage {
   toolMode?: ToolMode;
   attachments?: Attachment[];
   artifact?: StudioArtifact;
-  thinking?: string;
   thinkingDurationMs?: number;
   searchQueries?: string[];
   references?: SearchReference[];
+  citationSupports?: CitationSupport[];
   activitySteps?: ActivityStep[];
   streamStatus?: ChatStreamStatus;
   error?: string;

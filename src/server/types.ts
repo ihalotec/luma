@@ -20,6 +20,16 @@ export interface GeminiStreamChunkLike {
           title?: string;
         };
       }>;
+      groundingSupports?: Array<{
+        confidenceScores?: number[];
+        groundingChunkIndices?: number[];
+        segment?: {
+          startIndex?: number;
+          endIndex?: number;
+          partIndex?: number;
+          text?: string;
+        };
+      }>;
     };
   }>;
 }
@@ -27,6 +37,8 @@ export interface GeminiStreamChunkLike {
 export interface CreateAppOptions {
   /** Test-only override allowing a local loopback fake upstream without weakening env SSRF checks. */
   upstreamBaseUrl?: string;
+  /** Explicit upstream idle/inactivity timeout in milliseconds (defaults under Bun's 120s SSE idleTimeout). */
+  upstreamTimeoutMs?: number;
   /** Test-only override so automated tests never require or mutate real API keys. */
   apiKey?: string;
   /** Test-only override for GEMINI_API_KEY. */
@@ -95,6 +107,15 @@ export interface ReferenceItem {
   url: string;
   domain: string;
   snippet?: string;
+}
+
+export interface CitationSupportPayload {
+  id: string;
+  text: string;
+  sourceIds: string[];
+  sourceUrls?: string[];
+  startIndex?: number;
+  endIndex?: number;
 }
 
 export interface ChatStreamEmitter {

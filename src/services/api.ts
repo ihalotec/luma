@@ -3,6 +3,7 @@ import type {
   Attachment,
   ChatMessage,
   ChatModelId,
+  CitationSupport,
   DocumentArtifact,
   HtmlArtifact,
   ReasoningMode,
@@ -32,10 +33,10 @@ interface StreamChatParams {
   useWebSearch?: boolean;
   signal?: AbortSignal;
   onDelta: (chunk: string) => void;
-  onThoughtDelta?: (chunk: string) => void;
   onThinkingDuration?: (durationMs: number) => void;
   onSearchQueries?: (queries: string[]) => void;
   onReferences?: (references: SearchReference[]) => void;
+  onCitationSupports?: (supports: CitationSupport[]) => void;
   onActivity?: (step: ActivityStep) => void;
 }
 
@@ -104,10 +105,10 @@ export async function streamChatCompletion({
   useWebSearch = true,
   signal,
   onDelta,
-  onThoughtDelta,
   onThinkingDuration,
   onSearchQueries,
   onReferences,
+  onCitationSupports,
   onActivity,
 }: StreamChatParams): Promise<string> {
   const response = await fetch('/api/chat/stream', {
@@ -167,10 +168,10 @@ export async function streamChatCompletion({
 
     const parsed = JSON.parse(jsonText) as {
       delta?: string;
-      thoughtDelta?: string;
       thinkingDurationMs?: number;
       searchQueries?: string[];
       references?: SearchReference[];
+      citationSupports?: CitationSupport[];
       activity?: ActivityStep;
       done?: boolean;
       error?: string;
@@ -182,9 +183,6 @@ export async function streamChatCompletion({
     if (parsed.activity) {
       onActivity?.(parsed.activity);
     }
-    if (parsed.thoughtDelta) {
-      onThoughtDelta?.(parsed.thoughtDelta);
-    }
     if (typeof parsed.thinkingDurationMs === 'number') {
       onThinkingDuration?.(parsed.thinkingDurationMs);
     }
@@ -193,6 +191,9 @@ export async function streamChatCompletion({
     }
     if (Array.isArray(parsed.references)) {
       onReferences?.(parsed.references);
+    }
+    if (Array.isArray(parsed.citationSupports)) {
+      onCitationSupports?.(parsed.citationSupports);
     }
     if (parsed.delta) {
       fullText += parsed.delta;

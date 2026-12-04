@@ -12,7 +12,7 @@ import {
   handleVisualTool,
   prepareChatStream,
 } from './handlers';
-import { LOCKED_MODEL } from './providers';
+import { LOCKED_MODEL, SSE_IDLE_TIMEOUT_SECONDS } from './providers';
 import { formatSseFrame } from './sse';
 import type { CreateAppOptions } from './types';
 
@@ -44,7 +44,7 @@ export function createElysiaApp(options?: CreateAppOptions) {
   return new Elysia({
     serve: {
       maxRequestBodySize: 16 * 1024 * 1024,
-      idleTimeout: 120,
+      idleTimeout: SSE_IDLE_TIMEOUT_SECONDS,
     },
   })
     .onError(ParseError, ({ set }) => {

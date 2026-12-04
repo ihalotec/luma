@@ -7,6 +7,7 @@ import {
   callModelRawCompletion,
   clearCachedModelInfo,
   createGeminiClient,
+  createUpstreamWatchdog,
   extractHtmlToolPayload,
   fetchLunaCompletionWithFailover,
   fetchUpstreamModels,
@@ -15,6 +16,7 @@ import {
   getGeminiApiKey,
   getLlmApiKey,
   getLlmBaseUrl,
+  getUpstreamTimeoutMs,
   LOCKED_MODEL,
   normalizeGeminiFinishReason,
   normalizeSelectedModel,
@@ -27,6 +29,7 @@ import { chatTerminalFrame, isStreamCompleteSuccess, ThinkTagSplitter } from './
 import type {
   ActivityPayload,
   ChatStreamEmitter,
+  CitationSupportPayload,
   CreateAppOptions,
   GeminiStreamChunkLike,
   IncomingMessage,
@@ -161,6 +164,8 @@ export function prepareChatStream(
       }))
       .filter((entry) => entry.parts.length > 0);
 
+    const upstreamTimeoutMs = getUpstreamTimeoutMs(options);
+
     return {
       ok: true,
       runStream: async (emitter: ChatStreamEmitter) => {
@@ -171,40 +176,43 @@ export function prepareChatStream(
         };
 
         const refByUrl = new Map<string, ReferenceItem>();
+        const chunkRefsByIndex: Array<ReferenceItem | null> = [];
         const addSafeReference = (
           rawUrl?: string,
           rawTitle?: string,
           snippet?: string
-        ): boolean => {
-          if (!rawUrl || typeof rawUrl !== 'string') return false;
+        ): { ref: ReferenceItem; isNew: boolean } | null => {
+          if (!rawUrl || typeof rawUrl !== 'string') return null;
           try {
             const parsed = new URL(rawUrl.trim());
-            if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+            if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
             const safeUrl = parsed.toString();
-            if (refByUrl.has(safeUrl)) return false;
+            const existing = refByUrl.get(safeUrl);
+            if (existing) {
+              return { ref: existing, isNew: false };
+            }
             const domain = parsed.hostname.replace(/^www\./, '');
             const nextIndex = refByUrl.size + 1;
-            refByUrl.set(safeUrl, {
+            const created: ReferenceItem = {
               id: `ref-${nextIndex}`,
               index: nextIndex,
               title: (rawTitle?.trim() || domain).slice(0, 140),
               url: safeUrl,
               domain,
               snippet: snippet?.trim().slice(0, 180),
-            });
-            return true;
+            };
+            refByUrl.set(safeUrl, created);
+            return { ref: created, isNew: true };
           } catch {
-            return false;
+            return null;
           }
         };
 
-        const geminiController = new AbortController();
-        let clientDisconnected = false;
+        const watchdog = createUpstreamWatchdog(upstreamTimeoutMs);
         let activeIterator: AsyncIterator<GeminiStreamChunkLike> | null = null;
 
         const unsubscribeAbort = emitter.onAbort(() => {
-          clientDisconnected = true;
-          geminiController.abort();
+          watchdog.abortFromClient();
           if (activeIterator && typeof activeIterator.return === 'function') {
             void Promise.resolve(activeIterator.return(undefined)).catch(() => {});
           }
@@ -244,6 +252,10 @@ export function prepareChatStream(
 
         const thinkingLevel = resolveGeminiThinkingLevel(reasoningMode);
         const seenQueries = new Set<string>();
+        const supportsByKey = new Map<string, CitationSupportPayload>();
+        const answerTextByPartIndex = new Map<number, string>();
+        let accumulatedAnswerText = '';
+        let supportCounter = 0;
         let prepareFinished = false;
         let thoughtStartMs: number | null = null;
         let thoughtFinishedSent = false;
@@ -330,14 +342,14 @@ export function prepareChatStream(
                 contents: geminiContents,
                 useWebSearch: webSearchEnabled,
                 thinkingLevel,
-                abortSignal: geminiController.signal,
+                abortSignal: watchdog.signal,
               })
             : await createGeminiClient(geminiApiKey).models.generateContentStream({
                 model: GEMINI_MODEL,
                 contents: geminiContents,
                 config: {
                   systemInstruction,
-                  abortSignal: geminiController.signal,
+                  abortSignal: watchdog.signal,
                   thinkingConfig: {
                     includeThoughts: true,
                     thinkingLevel,
@@ -346,23 +358,72 @@ export function prepareChatStream(
                 },
               });
 
+          watchdog.touch();
           const iterator = stream[Symbol.asyncIterator]();
           activeIterator = iterator;
           let finishReason: string | undefined;
 
           while (true) {
-            if (clientDisconnected || geminiController.signal.aborted || emitter.isClosed()) {
+            if (watchdog.isClientAborted() || emitter.isClosed()) {
               break;
+            }
+            if (watchdog.isTimedOut()) {
+              throw watchdog.signal.reason instanceof Error
+                ? watchdog.signal.reason
+                : new Error('Model provider timed out.');
             }
             const nextResult = await iterator.next();
             if (nextResult.done) break;
-            if (clientDisconnected || geminiController.signal.aborted || emitter.isClosed()) {
+            if (watchdog.isClientAborted() || emitter.isClosed()) {
               break;
             }
+            watchdog.touch();
+
             const chunk = nextResult.value;
             const candidate = chunk.candidates?.[0];
             const normalizedReason = normalizeGeminiFinishReason(candidate?.finishReason);
             if (normalizedReason) finishReason = normalizedReason;
+
+            // Process answer/thought parts first so UTF-8 segment offsets match accumulated text
+            const parts = candidate?.content?.parts;
+            if (Array.isArray(parts) && parts.length > 0) {
+              for (let partIndex = 0; partIndex < parts.length; partIndex += 1) {
+                const part = parts[partIndex];
+                if (!part?.text) continue;
+                if (part.thought) {
+                  // Only emit safe status activity; never forward raw reasoning prose to client
+                  finishPrepareIfNeeded();
+                  if (thoughtStartMs === null) {
+                    thoughtStartMs = Date.now();
+                    writeActivity({
+                      id: 'step-think',
+                      kind: 'think',
+                      label: 'Thinking',
+                      status: 'running',
+                    });
+                  }
+                } else {
+                  emitGeminiThinkingDone();
+                  markGeminiWritingStarted();
+                  accumulatedAnswerText += part.text;
+                  answerTextByPartIndex.set(
+                    partIndex,
+                    (answerTextByPartIndex.get(partIndex) ?? '') + part.text
+                  );
+                  if (!emitter.isClosed()) {
+                    emitter.send({ delta: part.text });
+                  }
+                }
+              }
+            } else if (typeof chunk.text === 'string' && chunk.text.length > 0) {
+              emitGeminiThinkingDone();
+              markGeminiWritingStarted();
+              accumulatedAnswerText += chunk.text;
+              answerTextByPartIndex.set(0, (answerTextByPartIndex.get(0) ?? '') + chunk.text);
+              if (!emitter.isClosed()) {
+                emitter.send({ delta: chunk.text });
+              }
+            }
 
             const grounding = candidate?.groundingMetadata;
             if (grounding) {
@@ -377,8 +438,13 @@ export function prepareChatStream(
               }
               let addedRefs = false;
               if (Array.isArray(grounding.groundingChunks)) {
-                for (const gc of grounding.groundingChunks) {
-                  if (gc?.web?.uri && addSafeReference(gc.web.uri, gc.web.title)) {
+                for (let chunkIdx = 0; chunkIdx < grounding.groundingChunks.length; chunkIdx += 1) {
+                  const gc = grounding.groundingChunks[chunkIdx];
+                  const added = gc?.web?.uri
+                    ? addSafeReference(gc.web.uri, gc.web.title)
+                    : null;
+                  chunkRefsByIndex[chunkIdx] = added ? added.ref : null;
+                  if (added?.isNew) {
                     addedRefs = true;
                   }
                 }
@@ -417,46 +483,93 @@ export function prepareChatStream(
                   status: startedWriting ? 'done' : 'running',
                 });
               }
-            }
 
-            const parts = candidate?.content?.parts;
-            if (Array.isArray(parts) && parts.length > 0) {
-              for (const part of parts) {
-                if (!part?.text) continue;
-                if (part.thought) {
-                  finishPrepareIfNeeded();
-                  if (thoughtStartMs === null) {
-                    thoughtStartMs = Date.now();
-                    writeActivity({
-                      id: 'step-think',
-                      kind: 'think',
-                      label: 'Thinking',
-                      status: 'running',
+              if (Array.isArray(grounding.groundingSupports) && grounding.groundingSupports.length > 0) {
+                let supportsUpdated = false;
+                for (const gs of grounding.groundingSupports) {
+                  if (!Array.isArray(gs?.groundingChunkIndices) || gs.groundingChunkIndices.length === 0) {
+                    continue;
+                  }
+                  const mappedRefs: ReferenceItem[] = [];
+                  const seenSourceIds = new Set<string>();
+                  for (const chunkIdx of gs.groundingChunkIndices) {
+                    if (typeof chunkIdx !== 'number') continue;
+                    const resolvedRef = chunkRefsByIndex[chunkIdx];
+                    if (resolvedRef && !seenSourceIds.has(resolvedRef.id)) {
+                      seenSourceIds.add(resolvedRef.id);
+                      mappedRefs.push(resolvedRef);
+                    }
+                  }
+                  if (mappedRefs.length === 0) continue;
+
+                  const seg = gs.segment;
+                  let claimText = typeof seg?.text === 'string' ? seg.text.trim() : '';
+                  if (
+                    !claimText &&
+                    typeof seg?.startIndex === 'number' &&
+                    typeof seg?.endIndex === 'number' &&
+                    seg.endIndex > seg.startIndex
+                  ) {
+                    const partSource =
+                      (typeof seg.partIndex === 'number'
+                        ? answerTextByPartIndex.get(seg.partIndex)
+                        : undefined) ?? accumulatedAnswerText;
+                    if (partSource) {
+                      claimText = Buffer.from(partSource, 'utf8')
+                        .subarray(Math.max(0, seg.startIndex), Math.max(0, seg.endIndex))
+                        .toString('utf8')
+                        .trim();
+                    }
+                  }
+                  if (!claimText) continue;
+
+                  const key = `${seg?.startIndex ?? ''}:${seg?.endIndex ?? ''}:${claimText}`;
+                  const existingSupport = supportsByKey.get(key);
+                  const nextSourceIds = existingSupport
+                    ? Array.from(new Set([...existingSupport.sourceIds, ...mappedRefs.map((r) => r.id)]))
+                    : mappedRefs.map((r) => r.id);
+                  const nextSourceUrls = existingSupport
+                    ? Array.from(new Set([...(existingSupport.sourceUrls ?? []), ...mappedRefs.map((r) => r.url)]))
+                    : mappedRefs.map((r) => r.url);
+
+                  if (!existingSupport) {
+                    supportCounter += 1;
+                    supportsByKey.set(key, {
+                      id: `sup-${supportCounter}`,
+                      text: claimText,
+                      sourceIds: nextSourceIds,
+                      sourceUrls: nextSourceUrls,
+                      startIndex: typeof seg?.startIndex === 'number' ? seg.startIndex : undefined,
+                      endIndex: typeof seg?.endIndex === 'number' ? seg.endIndex : undefined,
                     });
-                  }
-                  if (!emitter.isClosed()) {
-                    emitter.send({ thoughtDelta: part.text });
-                  }
-                } else {
-                  emitGeminiThinkingDone();
-                  markGeminiWritingStarted();
-                  if (!emitter.isClosed()) {
-                    emitter.send({ delta: part.text });
+                    supportsUpdated = true;
+                  } else if (
+                    nextSourceIds.length !== existingSupport.sourceIds.length ||
+                    nextSourceIds.some((id, i) => id !== existingSupport.sourceIds[i])
+                  ) {
+                    supportsByKey.set(key, {
+                      ...existingSupport,
+                      sourceIds: nextSourceIds,
+                      sourceUrls: nextSourceUrls,
+                    });
+                    supportsUpdated = true;
                   }
                 }
-              }
-            } else if (typeof chunk.text === 'string' && chunk.text.length > 0) {
-              emitGeminiThinkingDone();
-              markGeminiWritingStarted();
-              if (!emitter.isClosed()) {
-                emitter.send({ delta: chunk.text });
+                if (supportsUpdated && !emitter.isClosed()) {
+                  emitter.send({ citationSupports: Array.from(supportsByKey.values()) });
+                }
               }
             }
           }
 
-          if (clientDisconnected || geminiController.signal.aborted || emitter.isClosed()) {
+          if (watchdog.isClientAborted() || emitter.isClosed()) {
             emitter.end();
             return;
+          }
+          if (watchdog.isTimedOut()) {
+            throw watchdog.signal.reason instanceof Error
+              ? watchdog.signal.reason
+              : new Error('Model provider timed out.');
           }
 
           emitGeminiThinkingDone();
@@ -496,11 +609,15 @@ export function prepareChatStream(
             emitter.end();
           }
         } catch (err) {
-          if (clientDisconnected || geminiController.signal.aborted) {
+          if (watchdog.isClientAborted()) {
             emitter.end();
             return;
           }
-          const formatted = formatApiError(err);
+          const effectiveErr =
+            watchdog.isTimedOut() && watchdog.signal.reason instanceof Error
+              ? watchdog.signal.reason
+              : err;
+          const formatted = formatApiError(effectiveErr);
           const current = activeStepId();
           writeActivity({
             id: current.id,
@@ -513,6 +630,7 @@ export function prepareChatStream(
             emitter.end();
           }
         } finally {
+          watchdog.dispose();
           unsubscribeAbort();
         }
       },
@@ -528,6 +646,7 @@ export function prepareChatStream(
     return { ok: false, status: formatted.status, error: formatted.message };
   }
   const baseUrl = getLlmBaseUrl(options);
+  const upstreamTimeoutMs = getUpstreamTimeoutMs(options);
 
   return {
     ok: true,
@@ -566,13 +685,11 @@ export function prepareChatStream(
         }
       };
 
-      const upstreamController = new AbortController();
-      let clientDisconnected = false;
+      const watchdog = createUpstreamWatchdog(upstreamTimeoutMs);
       let upstreamReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
 
       const unsubscribeAbort = emitter.onAbort(() => {
-        clientDisconnected = true;
-        upstreamController.abort();
+        watchdog.abortFromClient();
         if (upstreamReader) {
           void upstreamReader.cancel().catch(() => {});
         }
@@ -696,8 +813,9 @@ export function prepareChatStream(
           apiKey,
           messages: openAiMessages,
           stream: true,
-          signal: upstreamController.signal,
+          signal: watchdog.signal,
         });
+        watchdog.touch();
 
         if (!upstream.ok) {
           let detail = `Upstream error (${upstream.status})`;
@@ -732,6 +850,7 @@ export function prepareChatStream(
             }>;
             citations?: string[];
           };
+          watchdog.touch();
           if (payload?.error) {
             throw new Error(
               typeof payload.error === 'string'
@@ -743,8 +862,8 @@ export function prepareChatStream(
           const msg = choice?.message;
           const reasoning = msg?.reasoning_content || msg?.reasoning;
           if (reasoning && !emitter.isClosed()) {
+            // Never forward private reasoning text to browser stream; expose safe status only
             ensureThinkingStarted();
-            emitter.send({ thoughtDelta: reasoning });
             emitThinkingDoneIfNeeded();
           }
           if (msg?.content && !emitter.isClosed()) {
@@ -754,7 +873,6 @@ export function prepareChatStream(
             const fullAnswer = split.answer + tail.answer;
             if (fullThought) {
               ensureThinkingStarted();
-              emitter.send({ thoughtDelta: fullThought });
               emitThinkingDoneIfNeeded();
             }
             if (fullAnswer) {
@@ -876,8 +994,8 @@ export function prepareChatStream(
               '';
 
             if (reasoningChunk) {
+              // Redact private reasoning prose; only record safe thinking state
               ensureThinkingStarted();
-              emitter.send({ thoughtDelta: reasoningChunk });
             }
 
             const contentChunk =
@@ -893,7 +1011,6 @@ export function prepareChatStream(
               const { thought, answer } = splitter.push(contentChunk);
               if (thought) {
                 ensureThinkingStarted();
-                emitter.send({ thoughtDelta: thought });
               }
               if (answer) {
                 emitThinkingDoneIfNeeded();
@@ -937,14 +1054,20 @@ export function prepareChatStream(
         };
 
         while (true) {
-          if (clientDisconnected || upstreamController.signal.aborted || emitter.isClosed()) {
+          if (watchdog.isClientAborted() || emitter.isClosed()) {
             break;
+          }
+          if (watchdog.isTimedOut()) {
+            throw watchdog.signal.reason instanceof Error
+              ? watchdog.signal.reason
+              : new Error('Model provider timed out.');
           }
           const { done, value } = await reader.read();
           if (done) break;
-          if (clientDisconnected || upstreamController.signal.aborted || emitter.isClosed()) {
+          if (watchdog.isClientAborted() || emitter.isClosed()) {
             break;
           }
+          watchdog.touch();
 
           sseBuffer += decoder.decode(value, { stream: true });
           const lines = sseBuffer.split(/\r?\n/);
@@ -956,7 +1079,7 @@ export function prepareChatStream(
         }
 
         sseBuffer += decoder.decode();
-        if (sseBuffer.includes('\n') && !emitter.isClosed() && !clientDisconnected) {
+        if (sseBuffer.includes('\n') && !emitter.isClosed() && !watchdog.isClientAborted()) {
           const lines = sseBuffer.split(/\r?\n/);
           sseBuffer = lines.pop() ?? '';
           for (const rawLine of lines) {
@@ -964,15 +1087,19 @@ export function prepareChatStream(
           }
         }
 
-        if (clientDisconnected || upstreamController.signal.aborted || emitter.isClosed()) {
+        if (watchdog.isClientAborted() || emitter.isClosed()) {
           emitter.end();
           return;
+        }
+        if (watchdog.isTimedOut()) {
+          throw watchdog.signal.reason instanceof Error
+            ? watchdog.signal.reason
+            : new Error('Model provider timed out.');
         }
 
         const tail = splitter.flush();
         if (tail.thought && !emitter.isClosed()) {
           ensureThinkingStarted();
-          emitter.send({ thoughtDelta: tail.thought });
         }
         if (tail.answer && !emitter.isClosed()) {
           emitThinkingDoneIfNeeded();
@@ -1014,11 +1141,15 @@ export function prepareChatStream(
           emitter.end();
         }
       } catch (err) {
-        if (clientDisconnected || upstreamController.signal.aborted) {
+        if (watchdog.isClientAborted()) {
           emitter.end();
           return;
         }
-        const formatted = formatApiError(err);
+        const effectiveErr =
+          watchdog.isTimedOut() && watchdog.signal.reason instanceof Error
+            ? watchdog.signal.reason
+            : err;
+        const formatted = formatApiError(effectiveErr);
         const current = activeStepId();
         writeActivity({
           id: current.id,
@@ -1031,6 +1162,7 @@ export function prepareChatStream(
           emitter.end();
         }
       } finally {
+        watchdog.dispose();
         unsubscribeAbort();
       }
     },

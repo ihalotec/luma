@@ -5,7 +5,9 @@ import type {
   Attachment,
   ChatMessage,
   ChatThread,
+  CitationSupport,
   PromptTemplate,
+  SearchReference,
   SidebarMode,
   SlideDeckArtifact,
   SlideItem,
@@ -585,41 +587,124 @@ export function completeRunningActivitySteps(
   return finalizeActivitySteps(existing, 'done');
 }
 
-export type CitationToken =
-  | { type: 'text'; value: string }
-  | { type: 'citation'; index: number };
-
-/** Splits prose text into plain text segments and numeric [N] citation tokens that match valid reference indices */
-export function splitCitationTokens(
-  text: string,
-  validIndices: ReadonlySet<number>
-): CitationToken[] {
-  if (!text || validIndices.size === 0) {
-    return text ? [{ type: 'text', value: text }] : [];
-  }
-
-  const tokens: CitationToken[] = [];
-  const regex = /\[(\d{1,2})\]/g;
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
-
-  while ((match = regex.exec(text)) !== null) {
-    const num = Number(match[1]);
-    if (!validIndices.has(num)) {
-      continue;
-    }
-    if (match.index > lastIndex) {
-      tokens.push({ type: 'text', value: text.slice(lastIndex, match.index) });
-    }
-    tokens.push({ type: 'citation', index: num });
-    lastIndex = match.index + match[0].length;
-  }
-
-  if (lastIndex < text.length) {
-    tokens.push({ type: 'text', value: text.slice(lastIndex) });
-  }
-
-  return tokens.length > 0 ? tokens : [{ type: 'text', value: text }];
+export interface ClaimCitationInsertion {
+  offset: number;
+  references: SearchReference[];
 }
 
+function normalizeUrlKey(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export function resolveReferencesForSupport(
+  support: CitationSupport,
+  references: SearchReference[]
+): SearchReference[] {
+  if (!references || references.length === 0) return [];
+
+  const refById = new Map<string, SearchReference>();
+  const refByUrl = new Map<string, SearchReference>();
+  for (const ref of references) {
+    if (ref.id) refById.set(ref.id, ref);
+    const urlKey = normalizeUrlKey(ref.url);
+    if (urlKey && !refByUrl.has(urlKey)) {
+      refByUrl.set(urlKey, ref);
+    }
+  }
+
+  const resolved: SearchReference[] = [];
+  const seenIds = new Set<string>();
+
+  for (const id of support.sourceIds ?? []) {
+    const match = refById.get(id);
+    if (match && !seenIds.has(match.id)) {
+      seenIds.add(match.id);
+      resolved.push(match);
+    }
+  }
+
+  if (resolved.length === 0 && Array.isArray(support.sourceUrls)) {
+    for (const rawUrl of support.sourceUrls) {
+      const urlKey = normalizeUrlKey(rawUrl);
+      if (!urlKey) continue;
+      const match = refByUrl.get(urlKey);
+      if (match && !seenIds.has(match.id)) {
+        seenIds.add(match.id);
+        resolved.push(match);
+      }
+    }
+  }
+
+  return resolved;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function findClaimSpanInBlock(blockText: string, claimText: string): { start: number; end: number } | null {
+  const trimmed = claimText.trim();
+  if (!trimmed || !blockText) return null;
+
+  const exactIdx = blockText.indexOf(trimmed);
+  if (exactIdx !== -1) {
+    return { start: exactIdx, end: exactIdx + trimmed.length };
+  }
+
+  const words = trimmed.split(/\s+/).filter(Boolean);
+  if (words.length === 0) return null;
+  const pattern = words.map(escapeRegExp).join('\\s+');
+  const regex = new RegExp(pattern, 'u');
+  const match = regex.exec(blockText);
+  if (match && typeof match.index === 'number') {
+    return { start: match.index, end: match.index + match[0].length };
+  }
+
+  return null;
+}
+
+/**
+ * Resolves verified inline citation insertion offsets within a rendered block's plain text
+ * using explicit claim-to-source supports (`groundingSupports` + `groundingChunks`).
+ * Never auto-converts literal `[1]` numbers without explicit claim mappings.
+ */
+export function resolveClaimCitationInsertions(
+  blockText: string,
+  citationSupports: CitationSupport[] | undefined,
+  references: SearchReference[] | undefined
+): ClaimCitationInsertion[] {
+  if (!blockText || !citationSupports || citationSupports.length === 0 || !references || references.length === 0) {
+    return [];
+  }
+
+  const byOffset = new Map<number, SearchReference[]>();
+
+  for (const support of citationSupports) {
+    const span = findClaimSpanInBlock(blockText, support.text);
+    if (!span) continue;
+
+    const resolvedRefs = resolveReferencesForSupport(support, references);
+    if (resolvedRefs.length === 0) continue;
+
+    const existing = byOffset.get(span.end) ?? [];
+    const seen = new Set(existing.map((r) => r.id));
+    for (const ref of resolvedRefs) {
+      if (!seen.has(ref.id)) {
+        seen.add(ref.id);
+        existing.push(ref);
+      }
+    }
+    byOffset.set(span.end, existing);
+  }
+
+  return Array.from(byOffset.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([offset, refs]) => ({ offset, references: refs }));
+}
 

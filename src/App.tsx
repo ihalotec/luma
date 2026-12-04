@@ -103,6 +103,22 @@ function loadInitialProjects(): ProjectFolder[] {
   return createSeedProjects();
 }
 
+function sanitizeLoadedThreads(rawThreads: unknown[]): ChatThread[] {
+  return rawThreads.map((rawThread) => {
+    const thread = rawThread as ChatThread;
+    return {
+      ...thread,
+      messages: Array.isArray(thread.messages)
+        ? thread.messages.map((rawMsg) => {
+            const copy = { ...rawMsg } as ChatMessage & { thinking?: unknown };
+            delete copy.thinking;
+            return copy as ChatMessage;
+          })
+        : [],
+    };
+  });
+}
+
 function loadInitialThreads(): ChatThread[] {
   try {
     const raw = window.localStorage.getItem(STORAGE_THREADS_KEY);
@@ -112,13 +128,14 @@ function loadInitialThreads(): ChatThread[] {
     }
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed)) {
+      const sanitized = sanitizeLoadedThreads(parsed);
       const alreadySeeded = window.localStorage.getItem(STORAGE_LONG_CHAT_SEEDED_KEY) === '1';
       if (!alreadySeeded) {
         window.localStorage.setItem(STORAGE_LONG_CHAT_SEEDED_KEY, '1');
-        const withoutOldSample = parsed.filter((t: ChatThread) => t.id !== LONG_SAMPLE_THREAD_ID);
+        const withoutOldSample = sanitized.filter((t) => t.id !== LONG_SAMPLE_THREAD_ID);
         return [createLongSampleThread(), ...withoutOldSample];
       }
-      return parsed;
+      return sanitized;
     }
   } catch {
     // Ignore corrupt storage
@@ -834,7 +851,6 @@ export default function App() {
           completedAssistantText = `${artifact.title}: ${summary}`;
           turnSucceeded = true;
         } else {
-          let receivedThought = false;
           let receivedDuration = false;
           const fullText = await streamChatCompletion({
             messages: requestHistory,
@@ -854,16 +870,6 @@ export default function App() {
                 msgs.map((m) =>
                   m.id === assistantMsgId
                     ? { ...m, activitySteps: upsertActivityStep(m.activitySteps, step) }
-                    : m
-                )
-              );
-            },
-            onThoughtDelta: (thoughtChunk) => {
-              receivedThought = true;
-              updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
-                msgs.map((m) =>
-                  m.id === assistantMsgId
-                    ? { ...m, thinking: (m.thinking ?? '') + thoughtChunk, error: undefined }
                     : m
                 )
               );
@@ -890,6 +896,13 @@ export default function App() {
                 )
               );
             },
+            onCitationSupports: (supports) => {
+              updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
+                msgs.map((m) =>
+                  m.id === assistantMsgId ? { ...m, citationSupports: supports } : m
+                )
+              );
+            },
             onDelta: (chunk) => {
               updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
                 msgs.map((m) =>
@@ -901,7 +914,7 @@ export default function App() {
             },
           });
 
-          if (!fullText.trim() && !receivedThought) {
+          if (!fullText.trim()) {
             throw new Error(
               `No response was returned by ${settings.model === 'gemini' ? 'Gemini' : 'Luna'}. Please try again.`
             );
@@ -1074,10 +1087,10 @@ export default function App() {
               ...m,
               content: '',
               startedAt: Date.now(),
-              thinking: undefined,
               thinkingDurationMs: undefined,
               searchQueries: undefined,
               references: undefined,
+              citationSupports: undefined,
               activitySteps: undefined,
               streamStatus: 'streaming',
               error: undefined,
