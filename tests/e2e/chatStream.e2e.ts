@@ -917,6 +917,47 @@ test('browser E2E on Elysia 2 + Bun: Activity & Sources, citations/mobile drawer
   assert.equal(lunaQueue.length, 0, 'All scripted Luna turns should be consumed cleanly');
   assert.equal(geminiQueue.length, 0, 'All scripted Gemini turns should be consumed cleanly');
 
+  // Reload a previously persisted in-flight answer: keep text, no inferred completion.
+  await runPlaywrightCli(session, ['run-code', `async (page) => {
+      const key = 'luma_workspace_threads_v2';
+      await page.evaluate((storageKey) => {
+        const time = Date.now();
+        const threads = JSON.parse(localStorage.getItem(storageKey) || '[]');
+        threads.unshift({
+          id: 'synthetic-reload-stream',
+          title: 'Saved interrupted fixture',
+          createdAt: time,
+          updatedAt: time,
+          pinned: false,
+          messages: [
+            { id: 'reload-ask', role: 'user', content: 'Synthetic reload prompt', createdAt: time },
+            { id: 'reload-answer', role: 'assistant', content: 'Preserved partial answer.', createdAt: time,
+              streamStatus: 'streaming', thinking: 'SYNTHETIC_LEGACY_THOUGHT',
+              activitySteps: [{ id: 'write', kind: 'write', label: 'Writing answer', status: 'running' }],
+              references: [{ id: 'reload-source', index: 1, title: 'Synthetic recovery source', url: 'https://example.com/reload', domain: 'example.com' }],
+              citationSupports: [{ id: 'reload-support', text: 'Preserved partial answer.', sourceIds: ['reload-source'] }],
+            },
+          ],
+        });
+        localStorage.setItem(storageKey, JSON.stringify(threads));
+      }, key);
+      await page.reload();
+      await page.getByRole('button', { name: 'Saved interrupted fixture', exact: true }).click();
+      const article = page.locator('main article').last();
+      await article.getByText('Preserved partial answer.', { exact: true }).waitFor({ state: 'visible' });
+      const alert = article.getByRole('alert');
+      await alert.getByText('Response interrupted (partial answer above)').waitFor({ state: 'visible' });
+      await alert.getByRole('button', { name: /Try again/i }).waitFor({ state: 'visible' });
+      if (await article.locator('.luma-prose button[data-source-id]').count()) {
+        throw new Error('Reloaded partial response unexpectedly shows an inline citation');
+      }
+      const saved = await page.evaluate((storageKey) =>
+        JSON.parse(localStorage.getItem(storageKey) || '[]').find((thread) => thread.id === 'synthetic-reload-stream').messages[1], key);
+      if (saved.streamStatus !== 'interrupted' || saved.thinking !== undefined ||
+          saved.citationSupports !== undefined || saved.activitySteps[0].status !== 'interrupted' ||
+          saved.references[0].id !== 'reload-source') throw new Error('Restored partial chat must be sanitized and preserve the generic Sources list');
+    }`]);
+
   // Verify zero browser console errors
   const consoleOutput = await runPlaywrightCli(session, ['console', 'error']);
   assert.match(consoleOutput, /Errors: 0/, `Unexpected browser console errors:\n${consoleOutput}`);
