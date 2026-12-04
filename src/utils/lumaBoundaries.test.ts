@@ -40,7 +40,9 @@ test('chat API rejects PDF before upstream and distinguishes complete or interru
     else process.env.LLM_BASE_URL = previousUrl;
     if (previousAlias === undefined) delete process.env.OPENAI_API_KEY;
     else process.env.OPENAI_API_KEY = previousAlias;
-    return new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    return new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve()))
+    );
   });
   await once(server, 'listening');
   const address = server.address();
@@ -50,12 +52,18 @@ test('chat API rejects PDF before upstream and distinguishes complete or interru
   let upstreamBody = '';
   let upstreamType = 'text/event-stream';
   const line = (data: unknown) => 'data: ' + JSON.stringify(data) + '\n\n';
-  const readDeltas = (events: string) => events.split('\n\n').filter((frame) => frame.startsWith('data: '))
-    .map((frame) => (JSON.parse(frame.slice(6)) as { delta?: string }).delta ?? '').join('');
+  const readDeltas = (events: string) =>
+    events
+      .split('\n\n')
+      .filter((frame) => frame.startsWith('data: '))
+      .map((frame) => (JSON.parse(frame.slice(6)) as { delta?: string }).delta ?? '')
+      .join('');
   const delta = line({ choices: [{ delta: { content: 'partial answer' } }] });
   function send(body: unknown) {
     return nativeFetch(origin + '/api/chat/stream', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
     });
   }
   globalThis.fetch = async (url) => {
@@ -128,7 +136,9 @@ test('chat API rejects PDF before upstream and distinguishes complete or interru
 
 test('browser client preserves partial text and rejects EOF without a complete terminal event', async (t) => {
   const previousFetch = globalThis.fetch;
-  t.after(() => { globalThis.fetch = previousFetch; });
+  t.after(() => {
+    globalThis.fetch = previousFetch;
+  });
   let payload = 'data: {"delta":"partial"}\n\n';
   globalThis.fetch = async () => new Response(payload);
   const seen: string[] = [];
@@ -142,6 +152,11 @@ test('browser client preserves partial text and rejects EOF without a complete t
   await assert.rejects(() => streamChatCompletion(args), /interrupted before completion/);
   assert.deepEqual(seen, ['partial']);
 
-  payload += 'data: {"done":true}\n\n';
+  seen.length = 0;
+  payload += 'data: {"done":true}';
+  await assert.rejects(() => streamChatCompletion(args), /interrupted before completion/);
+  assert.deepEqual(seen, ['partial']);
+
+  payload += '\n\n';
   assert.equal(await streamChatCompletion(args), 'partial');
 });

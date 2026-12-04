@@ -243,24 +243,28 @@ export function MessageList({
                 {msg.error ? (
                   <>
                     {msg.content && <MarkdownRenderer content={msg.content} />}
-                  <div
-                    role="alert"
-                    className="mt-2 flex items-start gap-3 rounded-2xl border border-red-200 bg-red-50/80 px-4 py-3 text-sm text-red-800 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-300"
-                  >
-                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                    <div className="min-w-0 flex-1">
-                      <p className="font-medium">{msg.content ? 'Response interrupted (partial answer above)' : 'Could not complete response'}</p>
-                      <p className="mt-0.5 text-xs opacity-90">{msg.error}</p>
-                      <button
-                        type="button"
-                        onClick={() => onRegenerate(msg.id)}
-                        className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-red-300 bg-white px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50 dark:border-red-800 dark:bg-red-950/60 dark:text-red-200 dark:hover:bg-red-900/50"
-                      >
-                        <RotateCcw className="h-3 w-3" />
-                        <span>Try again</span>
-                      </button>
+                    <div
+                      role="alert"
+                      className="mt-2 flex items-start gap-3 rounded-2xl border border-red-200 bg-red-50/80 px-4 py-3 text-sm text-red-800 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-300"
+                    >
+                      <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                      <div className="min-w-0 flex-1">
+                        <p className="font-medium">
+                          {msg.content
+                            ? 'Response interrupted (partial answer above)'
+                            : 'Could not complete response'}
+                        </p>
+                        <p className="mt-0.5 text-xs opacity-90">{msg.error}</p>
+                        <button
+                          type="button"
+                          onClick={() => onRegenerate(msg.id)}
+                          className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-red-300 bg-white px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50 dark:border-red-800 dark:bg-red-950/60 dark:text-red-200 dark:hover:bg-red-900/50"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          <span>Try again</span>
+                        </button>
+                      </div>
                     </div>
-                  </div>
                   </>
                 ) : (
                   <>

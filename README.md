@@ -14,6 +14,7 @@ Luma is a minimalist, responsive ChatGPT-style workspace focused on everyday con
    - PDF input is not supported by this integration. Attach the document text as TXT or Markdown. Printing a generated document to PDF is unaffected.
 2. Run locally:
    - `npm run dev` — starts the Express + Vite full-stack server on port `3000`.
-   - `npm test` — runs unit tests (`node:test` via `tsx`).
+   - `npm test` — runs unit & API regression tests (`node:test` via `tsx`).
+   - `npm run test:e2e` — runs synthetic browser E2E tests against a local server + fake upstream (no real API key required).
    - `npm run lint` — runs TypeScript type checking (`tsc --noEmit`).
    - `npm run build` — builds the production frontend bundle into `dist/`.

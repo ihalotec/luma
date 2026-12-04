@@ -143,9 +143,11 @@ export async function streamChatCompletion({
     }
   }
 
+  // At EOF, discard any frame without the terminating blank line.
   if (!completed) {
     throw new Error('Response was interrupted before completion. Please try again.');
   }
+
   return fullText;
 }
 

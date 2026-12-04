@@ -486,7 +486,9 @@ export default function App() {
     []
   );
 
-  const [skippedPdfMessages, setSkippedPdfMessages] = useState<ReadonlySet<string>>(() => new Set());
+  const [skippedPdfMessages, setSkippedPdfMessages] = useState<ReadonlySet<string>>(
+    () => new Set()
+  );
 
   const handleSkipSavedPdfs = (messageId: string) => {
     if (isBusy) return;
@@ -513,9 +515,10 @@ export default function App() {
     }) => {
       const requestHistory = excludeSkippedPdfs(history, skippedPdfMessages);
       const lastUser = [...requestHistory].reverse().find((message) => message.role === 'user');
-      const requestAttachments = lastUser && skippedPdfMessages.has(lastUser.id)
-        ? lastUser.attachments ?? []
-        : promptAttachments;
+      const requestAttachments =
+        lastUser && skippedPdfMessages.has(lastUser.id)
+          ? lastUser.attachments ?? []
+          : promptAttachments;
 
       const controller = new AbortController();
       abortRef.current = controller;
