@@ -2,8 +2,9 @@ import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import { sanitizeSvgMarkup } from './src/utils/svgSanitizer';
+import { sanitizeConversationTitle } from './src/utils/chatLogic';
 
 dotenv.config();
 
@@ -27,6 +28,15 @@ export interface GeminiStreamChunkLike {
         thought?: boolean;
       }>;
     };
+    groundingMetadata?: {
+      webSearchQueries?: string[];
+      groundingChunks?: Array<{
+        web?: {
+          uri?: string;
+          title?: string;
+        };
+      }>;
+    };
   }>;
 }
 
@@ -42,6 +52,8 @@ export interface CreateAppOptions {
     model: string;
     systemInstruction: string;
     contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> }>;
+    useWebSearch?: boolean;
+    thinkingLevel?: ThinkingLevel;
   }) => AsyncIterable<GeminiStreamChunkLike> | Promise<AsyncIterable<GeminiStreamChunkLike>>;
 }
 
@@ -78,6 +90,12 @@ function normalizeGeminiFinishReason(reason: unknown): string | undefined {
   if (upper === 'STOP') return 'stop';
   if (upper === 'MAX_TOKENS') return 'length';
   return upper.toLowerCase();
+}
+
+function resolveGeminiThinkingLevel(reasoningMode: unknown): ThinkingLevel {
+  if (reasoningMode === 'instant') return ThinkingLevel.LOW;
+  if (reasoningMode === 'deep') return ThinkingLevel.HIGH;
+  return ThinkingLevel.MEDIUM;
 }
 
 function chatTerminalFrame(finishReason: unknown, sawDoneMarker = false) {
@@ -538,6 +556,62 @@ function extractJsonObject(rawText: string): Record<string, unknown> {
   throw new Error('The model returned an unexpected non-JSON format. Please try again.');
 }
 
+/**
+ * Extracts a structured HTML Studio payload whether the model replied with valid JSON
+ * OR raw/fenced `<!doctype html>` markup. Prevents "Unexpected token '<', '<!doctype '..." errors.
+ */
+export function extractHtmlToolPayload(
+  rawText: string,
+  fallbackPrompt = ''
+): { title: string; subtitle: string; summary: string; html: string } {
+  const withoutThink = rawText.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+
+  try {
+    const parsed = extractJsonObject(withoutThink);
+    if (typeof parsed.html === 'string' && parsed.html.trim().length > 0) {
+      return {
+        title: String(parsed.title || 'HTML Prototype').slice(0, 140),
+        subtitle: String(parsed.subtitle || 'Interactive single-file HTML').slice(0, 200),
+        summary: String(parsed.summary || 'Your HTML page is ready in HTML Studio.'),
+        html: sanitizeGeneratedHtml(parsed.html),
+      };
+    }
+  } catch {
+    // Fall through to raw HTML extraction
+  }
+
+  let htmlCandidate = '';
+  const htmlFence = /```(?:html|htm)?\s*([\s\S]*?)```/i.exec(withoutThink);
+  if (htmlFence && /<!doctype|<html|<body|<div|<main|<section|<style/i.test(htmlFence[1])) {
+    htmlCandidate = htmlFence[1].trim();
+  } else {
+    const docStart = withoutThink.search(/<!doctype\s+html|<html[\s>]/i);
+    if (docStart !== -1) {
+      const docEnd = withoutThink.search(/<\/html>/i);
+      htmlCandidate =
+        docEnd !== -1
+          ? withoutThink.slice(docStart, docEnd + '</html>'.length).trim()
+          : withoutThink.slice(docStart).trim();
+    }
+  }
+
+  if (htmlCandidate) {
+    const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(htmlCandidate);
+    const derivedTitle = sanitizeConversationTitle(
+      titleMatch?.[1] || fallbackPrompt || 'Interactive Prototype',
+      'Interactive Prototype'
+    );
+    return {
+      title: derivedTitle.slice(0, 140),
+      subtitle: 'Interactive single-file HTML prototype',
+      summary: `Built "${derivedTitle}" in HTML Studio.`,
+      html: sanitizeGeneratedHtml(htmlCandidate),
+    };
+  }
+
+  throw new Error('The model did not return valid HTML or JSON output. Please try again.');
+}
+
 function openAiContentToGeminiParts(
   content: string | OpenAiContentPart[]
 ): Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> {
@@ -563,50 +637,102 @@ function openAiContentToGeminiParts(
   return parts;
 }
 
-async function callGeminiJsonCompletion(
-  systemPrompt: string,
-  userContent: string | OpenAiContentPart[],
-  options?: CreateAppOptions
-): Promise<Record<string, unknown>> {
-  const apiKey = getGeminiApiKey(options);
-  const ai = createGeminiClient(apiKey);
-  const parts = openAiContentToGeminiParts(userContent);
+async function parseLunaCompletionText(response: Response): Promise<string> {
+  const rawBody = await response.text();
+  const trimmed = rawBody.trim();
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
 
-  const response = await ai.models.generateContent({
-    model: GEMINI_MODEL,
-    contents: [{ role: 'user', parts }],
-    config: {
-      systemInstruction: `${systemPrompt}\n\nRespond with a single valid JSON object only.`,
-      responseMimeType: 'application/json',
-    },
-  });
+  if (!response.ok) {
+    let detail = `Upstream error (${response.status})`;
+    if (trimmed.startsWith('{')) {
+      try {
+        const errJson = JSON.parse(trimmed) as { error?: { message?: string } | string };
+        if (typeof errJson.error === 'string') {
+          detail = errJson.error;
+        } else if (errJson.error?.message) {
+          detail = errJson.error.message;
+        }
+      } catch {
+        // Keep status fallback
+      }
+    } else if (contentType.includes('text/html') || /^<!doctype|^<html/i.test(trimmed)) {
+      detail = `The model gateway returned an HTML error page (HTTP ${response.status}). Please try again in a moment.`;
+    }
+    const err = new Error(detail) as Error & { statusCode?: number };
+    err.statusCode = response.status;
+    throw err;
+  }
 
-  const text = response.text ?? '';
-  return extractJsonObject(text);
+  if (contentType.includes('text/html') || /^<!doctype|^<html/i.test(trimmed)) {
+    const err = new Error(
+      'The model gateway returned an unexpected HTML page instead of a completion response. Please try again.'
+    ) as Error & { statusCode?: number };
+    err.statusCode = 502;
+    throw err;
+  }
+
+  try {
+    const data = JSON.parse(trimmed) as {
+      error?: { message?: string } | string;
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    if (data?.error) {
+      const msg =
+        typeof data.error === 'string'
+          ? data.error
+          : data.error.message || 'Upstream completion error.';
+      const err = new Error(msg) as Error & { statusCode?: number };
+      err.statusCode = 502;
+      throw err;
+    }
+    return data.choices?.[0]?.message?.content ?? '';
+  } catch (err) {
+    if (err instanceof Error && 'statusCode' in err) throw err;
+    const wrapped = new Error(
+      'Received a non-JSON response from the model provider. Please try again.'
+    ) as Error & { statusCode?: number };
+    wrapped.statusCode = 502;
+    throw wrapped;
+  }
 }
 
-async function callModelJsonCompletion(
+async function callModelRawCompletion(
   selectedModel: SelectedModelId,
   systemPrompt: string,
   userContent: string | OpenAiContentPart[],
-  options?: CreateAppOptions
-): Promise<Record<string, unknown>> {
+  options?: CreateAppOptions,
+  extra?: { expectJson?: boolean; lowLatency?: boolean }
+): Promise<string> {
   if (selectedModel === 'gemini') {
-    return callGeminiJsonCompletion(systemPrompt, userContent, options);
-  }
-  return callLunaJsonCompletion(systemPrompt, userContent, options);
-}
+    const apiKey = getGeminiApiKey(options);
+    const ai = createGeminiClient(apiKey);
+    const parts = openAiContentToGeminiParts(userContent);
 
-async function callLunaJsonCompletion(
-  systemPrompt: string,
-  userContent: string | OpenAiContentPart[],
-  options?: CreateAppOptions
-): Promise<Record<string, unknown>> {
+    const response = await ai.models.generateContent({
+      model: GEMINI_MODEL,
+      contents: [{ role: 'user', parts }],
+      config: {
+        systemInstruction: extra?.expectJson
+          ? `${systemPrompt}\n\nRespond with a single valid JSON object only.`
+          : systemPrompt,
+        ...(extra?.expectJson ? { responseMimeType: 'application/json' } : {}),
+        ...(extra?.lowLatency
+          ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+          : {}),
+      },
+    });
+    return response.text ?? '';
+  }
+
   const apiKey = options?.apiKey?.trim() || getLlmApiKey();
   const baseUrl = options?.upstreamBaseUrl?.trim().replace(/\/+$/, '') || getLlmBaseUrl();
-
   const messages: OpenAiMessage[] = [
-    { role: 'system', content: `${systemPrompt}\n\nRespond with a single valid JSON object only. Do not include markdown fences or commentary outside the JSON object.` },
+    {
+      role: 'system',
+      content: extra?.expectJson
+        ? `${systemPrompt}\n\nRespond with a single valid JSON object only. Do not include markdown fences or commentary outside the JSON object.`
+        : systemPrompt,
+    },
     { role: 'user', content: userContent },
   ];
 
@@ -617,27 +743,18 @@ async function callLunaJsonCompletion(
     stream: false,
   });
 
-  if (!response.ok) {
-    let detail = `Upstream error (${response.status})`;
-    try {
-      const errJson = (await response.json()) as { error?: { message?: string } | string };
-      if (typeof errJson.error === 'string') {
-        detail = errJson.error;
-      } else if (errJson.error?.message) {
-        detail = errJson.error.message;
-      }
-    } catch {
-      // Keep status error
-    }
-    const err = new Error(detail) as Error & { statusCode?: number };
-    err.statusCode = response.status;
-    throw err;
-  }
+  return parseLunaCompletionText(response);
+}
 
-  const data = (await response.json()) as {
-    choices?: Array<{ message?: { content?: string } }>;
-  };
-  const text = data.choices?.[0]?.message?.content ?? '';
+async function callModelJsonCompletion(
+  selectedModel: SelectedModelId,
+  systemPrompt: string,
+  userContent: string | OpenAiContentPart[],
+  options?: CreateAppOptions
+): Promise<Record<string, unknown>> {
+  const text = await callModelRawCompletion(selectedModel, systemPrompt, userContent, options, {
+    expectJson: true,
+  });
   return extractJsonObject(text);
 }
 
@@ -735,8 +852,17 @@ export function createApp(options?: CreateAppOptions) {
 
   // Streaming chat endpoint — supports Luna (OpenAI-compatible proxy) and Gemini (@google/genai)
   app.post('/api/chat/stream', async (req, res) => {
-    const { messages, model, responseTone, customInstructions, activeSkills } = req.body ?? {};
+    const {
+      messages,
+      model,
+      reasoningMode,
+      responseTone,
+      customInstructions,
+      activeSkills,
+      useWebSearch,
+    } = req.body ?? {};
     const selectedModel = normalizeSelectedModel(model);
+    const webSearchEnabled = useWebSearch !== false;
 
     if (!Array.isArray(messages) || messages.length === 0) {
       res.status(400).json({ error: 'At least one message is required.' });
@@ -779,6 +905,57 @@ export function createApp(options?: CreateAppOptions) {
       return;
     }
 
+    const activeSkillNames = Array.isArray(activeSkills)
+      ? (activeSkills as IncomingSkill[])
+          .map((s) => (typeof s?.name === 'string' ? s.name.trim() : ''))
+          .filter(Boolean)
+          .slice(0, 4)
+      : [];
+
+    const lastUserMessage = [...recentMessages].reverse().find((m) => m.role === 'user');
+    const attachmentCount = lastUserMessage?.attachments?.length ?? 0;
+
+    const writeActivity = (activity: {
+      id: string;
+      kind: 'analyze' | 'skills' | 'research' | 'think' | 'tool' | 'write';
+      label: string;
+      detail?: string;
+      queries?: string[];
+      status: 'running' | 'done';
+    }) => {
+      if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify({ activity })}\n\n`);
+      }
+    };
+
+    const refByUrl = new Map<
+      string,
+      { id: string; index: number; title: string; url: string; domain: string; snippet?: string }
+    >();
+
+    const addSafeReference = (rawUrl?: string, rawTitle?: string, snippet?: string): boolean => {
+      if (!rawUrl || typeof rawUrl !== 'string') return false;
+      try {
+        const parsed = new URL(rawUrl.trim());
+        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+        const safeUrl = parsed.toString();
+        if (refByUrl.has(safeUrl)) return false;
+        const domain = parsed.hostname.replace(/^www\./, '');
+        const nextIndex = refByUrl.size + 1;
+        refByUrl.set(safeUrl, {
+          id: `ref-${nextIndex}`,
+          index: nextIndex,
+          title: (rawTitle?.trim() || domain).slice(0, 140),
+          url: safeUrl,
+          domain,
+          snippet: snippet?.trim().slice(0, 180),
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
     // Gemini server-side streaming branch (@google/genai)
     if (selectedModel === 'gemini') {
       let geminiApiKey: string;
@@ -810,8 +987,46 @@ export function createApp(options?: CreateAppOptions) {
       res.setHeader('Connection', 'keep-alive');
       res.flushHeaders?.();
 
+      writeActivity({
+        id: 'step-analyze',
+        kind: 'analyze',
+        label:
+          attachmentCount > 0
+            ? `Reviewing request and ${attachmentCount} attachment${attachmentCount === 1 ? '' : 's'}`
+            : 'Understanding your request',
+        detail:
+          recentMessages.length > 1
+            ? `Using ${Math.min(recentMessages.length, 24)} messages of conversation context`
+            : undefined,
+        status: 'done',
+      });
+
+      if (activeSkillNames.length > 0) {
+        writeActivity({
+          id: 'step-skills',
+          kind: 'skills',
+          label: `Applying ${activeSkillNames.length} workspace skill${activeSkillNames.length === 1 ? '' : 's'}`,
+          detail: activeSkillNames.join(', '),
+          status: 'done',
+        });
+      }
+
+      writeActivity({
+        id: 'step-research',
+        kind: webSearchEnabled ? 'research' : 'think',
+        label: webSearchEnabled ? 'Thinking & searching web' : 'Thinking through response',
+        detail: webSearchEnabled
+          ? 'Checking live web sources and reasoning with Gemini'
+          : 'Analyzing with Gemini',
+        status: 'running',
+      });
+
+      const thinkingLevel = resolveGeminiThinkingLevel(reasoningMode);
+      const seenQueries = new Set<string>();
       let thoughtStartMs: number | null = null;
       let thoughtFinishedSent = false;
+      let startedWriting = false;
+
       const emitGeminiThinkingDone = () => {
         if (thoughtStartMs !== null && !thoughtFinishedSent && !res.writableEnded) {
           thoughtFinishedSent = true;
@@ -821,18 +1036,52 @@ export function createApp(options?: CreateAppOptions) {
         }
       };
 
+      const markGeminiWritingStarted = () => {
+        if (startedWriting) return;
+        startedWriting = true;
+        writeActivity({
+          id: 'step-research',
+          kind: webSearchEnabled ? 'research' : 'think',
+          label:
+            seenQueries.size > 0
+              ? `Searched ${seenQueries.size} web ${seenQueries.size === 1 ? 'query' : 'queries'}`
+              : refByUrl.size > 0
+                ? `Reviewed ${refByUrl.size} web source${refByUrl.size === 1 ? '' : 's'}`
+                : 'Completed reasoning',
+          queries: seenQueries.size > 0 ? Array.from(seenQueries) : undefined,
+          detail:
+            refByUrl.size > 0
+              ? `Grounded with ${refByUrl.size} verified source${refByUrl.size === 1 ? '' : 's'}`
+              : undefined,
+          status: 'done',
+        });
+        writeActivity({
+          id: 'step-write',
+          kind: 'write',
+          label: 'Writing response',
+          status: 'running',
+        });
+      };
+
       try {
         const stream = options?.geminiStreamOverride
           ? await options.geminiStreamOverride({
               model: GEMINI_MODEL,
               systemInstruction,
               contents: geminiContents,
+              useWebSearch: webSearchEnabled,
+              thinkingLevel,
             })
           : await createGeminiClient(geminiApiKey).models.generateContentStream({
               model: GEMINI_MODEL,
               contents: geminiContents,
               config: {
                 systemInstruction,
+                thinkingConfig: {
+                  includeThoughts: true,
+                  thinkingLevel,
+                },
+                ...(webSearchEnabled ? { tools: [{ googleSearch: {} }] } : {}),
               },
             });
 
@@ -844,25 +1093,110 @@ export function createApp(options?: CreateAppOptions) {
           const normalizedReason = normalizeGeminiFinishReason(candidate?.finishReason);
           if (normalizedReason) finishReason = normalizedReason;
 
+          const grounding = candidate?.groundingMetadata;
+          if (grounding) {
+            let addedQueries = false;
+            if (Array.isArray(grounding.webSearchQueries)) {
+              for (const q of grounding.webSearchQueries) {
+                if (typeof q === 'string' && q.trim() && !seenQueries.has(q.trim())) {
+                  seenQueries.add(q.trim());
+                  addedQueries = true;
+                }
+              }
+            }
+            let addedRefs = false;
+            if (Array.isArray(grounding.groundingChunks)) {
+              for (const gc of grounding.groundingChunks) {
+                if (gc?.web?.uri && addSafeReference(gc.web.uri, gc.web.title)) {
+                  addedRefs = true;
+                }
+              }
+            }
+            if (addedQueries && !res.writableEnded) {
+              const allQueries = Array.from(seenQueries);
+              res.write(`data: ${JSON.stringify({ searchQueries: allQueries })}\n\n`);
+              writeActivity({
+                id: 'step-research',
+                kind: 'research',
+                label: `Searching web (${allQueries.length})`,
+                queries: allQueries,
+                detail:
+                  refByUrl.size > 0
+                    ? `Found ${refByUrl.size} source${refByUrl.size === 1 ? '' : 's'} so far`
+                    : 'Gathering grounded references',
+                status: startedWriting ? 'done' : 'running',
+              });
+            }
+            if (addedRefs && !res.writableEnded) {
+              const allRefs = Array.from(refByUrl.values());
+              res.write(`data: ${JSON.stringify({ references: allRefs })}\n\n`);
+              writeActivity({
+                id: 'step-research',
+                kind: 'research',
+                label:
+                  seenQueries.size > 0
+                    ? `Searched ${seenQueries.size} web ${seenQueries.size === 1 ? 'query' : 'queries'}`
+                    : `Reading ${allRefs.length} web source${allRefs.length === 1 ? '' : 's'}`,
+                queries: seenQueries.size > 0 ? Array.from(seenQueries) : undefined,
+                detail: `Reviewing ${allRefs.length} grounded source${allRefs.length === 1 ? '' : 's'}`,
+                status: startedWriting ? 'done' : 'running',
+              });
+            }
+          }
+
           const parts = candidate?.content?.parts;
           if (Array.isArray(parts) && parts.length > 0) {
             for (const part of parts) {
               if (!part?.text) continue;
               if (part.thought) {
-                if (thoughtStartMs === null) thoughtStartMs = Date.now();
+                if (thoughtStartMs === null) {
+                  thoughtStartMs = Date.now();
+                  writeActivity({
+                    id: 'step-think',
+                    kind: 'think',
+                    label: 'Reasoning through key steps',
+                    detail: 'Synthesizing structure and checking edge cases',
+                    status: 'running',
+                  });
+                }
                 res.write(`data: ${JSON.stringify({ thoughtDelta: part.text })}\n\n`);
               } else {
+                if (thoughtStartMs !== null && !thoughtFinishedSent) {
+                  writeActivity({
+                    id: 'step-think',
+                    kind: 'think',
+                    label: 'Reasoning complete',
+                    status: 'done',
+                  });
+                }
                 emitGeminiThinkingDone();
+                markGeminiWritingStarted();
                 res.write(`data: ${JSON.stringify({ delta: part.text })}\n\n`);
               }
             }
           } else if (typeof chunk.text === 'string' && chunk.text.length > 0) {
             emitGeminiThinkingDone();
+            markGeminiWritingStarted();
             res.write(`data: ${JSON.stringify({ delta: chunk.text })}\n\n`);
           }
         }
 
         emitGeminiThinkingDone();
+        if (startedWriting) {
+          writeActivity({
+            id: 'step-write',
+            kind: 'write',
+            label: 'Response drafted',
+            status: 'done',
+          });
+        } else {
+          writeActivity({
+            id: 'step-research',
+            kind: webSearchEnabled ? 'research' : 'think',
+            label: 'Completed analysis',
+            status: 'done',
+          });
+        }
         if (!res.writableEnded) {
           res.write(`data: ${JSON.stringify(chatTerminalFrame(finishReason))}\n\n`);
           res.end();
@@ -906,13 +1240,42 @@ export function createApp(options?: CreateAppOptions) {
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
 
+    writeActivity({
+      id: 'step-analyze',
+      kind: 'analyze',
+      label:
+        attachmentCount > 0
+          ? `Reviewing request and ${attachmentCount} attachment${attachmentCount === 1 ? '' : 's'}`
+          : 'Understanding your request',
+      detail:
+        recentMessages.length > 1
+          ? `Using ${Math.min(recentMessages.length, 24)} messages of conversation context`
+          : undefined,
+      status: 'done',
+    });
+
+    if (activeSkillNames.length > 0) {
+      writeActivity({
+        id: 'step-skills',
+        kind: 'skills',
+        label: `Applying ${activeSkillNames.length} workspace skill${activeSkillNames.length === 1 ? '' : 's'}`,
+        detail: activeSkillNames.join(', '),
+        status: 'done',
+      });
+    }
+
+    writeActivity({
+      id: 'step-think',
+      kind: 'think',
+      label: 'Thinking & analyzing context',
+      detail: 'Evaluating intent and organizing answer structure',
+      status: 'running',
+    });
+
     let thoughtStartMs: number | null = null;
     let thoughtFinishedSent = false;
+    let startedWriting = false;
     const splitter = new ThinkTagSplitter();
-    const refByUrl = new Map<
-      string,
-      { id: string; index: number; title: string; url: string; domain: string; snippet?: string }
-    >();
 
     const emitThinkingDoneIfNeeded = () => {
       if (thoughtStartMs !== null && !thoughtFinishedSent && !res.writableEnded) {
@@ -923,27 +1286,21 @@ export function createApp(options?: CreateAppOptions) {
       }
     };
 
-    const addSafeReference = (rawUrl?: string, rawTitle?: string, snippet?: string): boolean => {
-      if (!rawUrl || typeof rawUrl !== 'string') return false;
-      try {
-        const parsed = new URL(rawUrl.trim());
-        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
-        const safeUrl = parsed.toString();
-        if (refByUrl.has(safeUrl)) return false;
-        const domain = parsed.hostname.replace(/^www\./, '');
-        const nextIndex = refByUrl.size + 1;
-        refByUrl.set(safeUrl, {
-          id: `ref-${nextIndex}`,
-          index: nextIndex,
-          title: (rawTitle?.trim() || domain).slice(0, 140),
-          url: safeUrl,
-          domain,
-          snippet: snippet?.trim().slice(0, 180),
-        });
-        return true;
-      } catch {
-        return false;
-      }
+    const markLunaWritingStarted = () => {
+      if (startedWriting) return;
+      startedWriting = true;
+      writeActivity({
+        id: 'step-think',
+        kind: 'think',
+        label: 'Analysis complete',
+        status: 'done',
+      });
+      writeActivity({
+        id: 'step-write',
+        kind: 'write',
+        label: 'Writing response',
+        status: 'running',
+      });
     };
 
     try {
@@ -1012,6 +1369,7 @@ export function createApp(options?: CreateAppOptions) {
             res.write(`data: ${JSON.stringify({ thinkingDurationMs: 1200 })}\n\n`);
           }
           if (fullAnswer) {
+            markLunaWritingStarted();
             res.write(`data: ${JSON.stringify({ delta: fullAnswer })}\n\n`);
           }
         }
@@ -1021,8 +1379,30 @@ export function createApp(options?: CreateAppOptions) {
             if (addSafeReference(url)) added = true;
           }
           if (added && !res.writableEnded) {
-            res.write(`data: ${JSON.stringify({ references: Array.from(refByUrl.values()) })}\n\n`);
+            const refs = Array.from(refByUrl.values());
+            writeActivity({
+              id: 'step-research',
+              kind: 'research',
+              label: `Reviewed ${refs.length} web source${refs.length === 1 ? '' : 's'}`,
+              status: 'done',
+            });
+            res.write(`data: ${JSON.stringify({ references: refs })}\n\n`);
           }
+        }
+        if (startedWriting) {
+          writeActivity({
+            id: 'step-write',
+            kind: 'write',
+            label: 'Response drafted',
+            status: 'done',
+          });
+        } else {
+          writeActivity({
+            id: 'step-think',
+            kind: 'think',
+            label: 'Analysis complete',
+            status: 'done',
+          });
         }
         if (!res.writableEnded) {
           res.write(`data: ${JSON.stringify(chatTerminalFrame(msg ? choice?.finish_reason : undefined))}\n\n`);
@@ -1116,6 +1496,7 @@ export function createApp(options?: CreateAppOptions) {
             }
             if (answer) {
               emitThinkingDoneIfNeeded();
+              markLunaWritingStarted();
               res.write(`data: ${JSON.stringify({ delta: answer })}\n\n`);
             }
           }
@@ -1136,7 +1517,14 @@ export function createApp(options?: CreateAppOptions) {
             }
           }
           if (addedRef) {
-            res.write(`data: ${JSON.stringify({ references: Array.from(refByUrl.values()) })}\n\n`);
+            const refs = Array.from(refByUrl.values());
+            writeActivity({
+              id: 'step-research',
+              kind: 'research',
+              label: `Reviewed ${refs.length} web source${refs.length === 1 ? '' : 's'}`,
+              status: startedWriting ? 'done' : 'running',
+            });
+            res.write(`data: ${JSON.stringify({ references: refs })}\n\n`);
           }
         } catch (parseErr) {
           if (parseErr instanceof SyntaxError) {
@@ -1176,9 +1564,25 @@ export function createApp(options?: CreateAppOptions) {
       }
       if (tail.answer && !res.writableEnded) {
         emitThinkingDoneIfNeeded();
+        markLunaWritingStarted();
         res.write(`data: ${JSON.stringify({ delta: tail.answer })}\n\n`);
       }
       emitThinkingDoneIfNeeded();
+      if (startedWriting) {
+        writeActivity({
+          id: 'step-write',
+          kind: 'write',
+          label: 'Response drafted',
+          status: 'done',
+        });
+      } else {
+        writeActivity({
+          id: 'step-think',
+          kind: 'think',
+          label: 'Analysis complete',
+          status: 'done',
+        });
+      }
 
       if (!res.writableEnded) {
         const terminal = chatTerminalFrame(finishReason, sawDoneMarker);
@@ -1198,11 +1602,64 @@ export function createApp(options?: CreateAppOptions) {
     }
   });
 
+  // Concise AI conversation title generator for automatic chat renaming
+  app.post('/api/chat/title', async (req, res) => {
+    const { messages, model } = req.body ?? {};
+    const selectedModel = normalizeSelectedModel(model);
+
+    if (!Array.isArray(messages) || messages.length === 0) {
+      res.status(400).json({ error: 'Messages are required to generate a conversation title.' });
+      return;
+    }
+
+    const snippet = (messages as Array<{ role?: string; content?: string }>)
+      .filter((m) => typeof m?.content === 'string' && m.content.trim().length > 0)
+      .slice(-6)
+      .map((m) => `${m.role === 'assistant' ? 'Assistant' : 'User'}: ${String(m.content).trim().slice(0, 500)}`)
+      .join('\n');
+
+    if (!snippet) {
+      res.json({ title: 'New Conversation' });
+      return;
+    }
+
+    const fallbackSource =
+      (messages as Array<{ role?: string; content?: string }>)
+        .find((m) => m?.role === 'user' && typeof m.content === 'string' && m.content.trim())
+        ?.content ?? 'New Conversation';
+    const fallbackTitle = sanitizeConversationTitle(fallbackSource, 'New Conversation');
+
+    try {
+      const rawTitle = await callModelRawCompletion(
+        selectedModel,
+        'Generate a concise, clear conversation title (3 to 7 words, title case, no quotes, no trailing punctuation, no prefix like "Title:"). Capture the main topic of the conversation.',
+        `Conversation excerpt:\n${snippet}`,
+        options,
+        { expectJson: false, lowLatency: true }
+      );
+      const title = sanitizeConversationTitle(rawTitle, fallbackTitle);
+      res.json({ title });
+    } catch {
+      res.json({ title: fallbackTitle });
+    }
+  });
+
   // Structured Document Studio generator / refiner (supports Luna and Gemini)
   app.post('/api/tools/document', async (req, res) => {
-    const { model, prompt, existingContent, refinementInstruction, attachments } = req.body ?? {};
+    const {
+      model,
+      prompt,
+      existingContent,
+      refinementInstruction,
+      conversationContext,
+      attachments,
+    } = req.body ?? {};
     const selectedModel = normalizeSelectedModel(model);
     const promptText = typeof prompt === 'string' ? prompt.trim().slice(0, 8000) : '';
+    const contextBlock =
+      typeof conversationContext === 'string' && conversationContext.trim().length > 0
+        ? `\n\nRecent conversation context:\n${conversationContext.trim().slice(0, 5000)}`
+        : '';
 
     if (!promptText && !refinementInstruction) {
       res.status(400).json({ error: 'Please describe the document you want to draft or refine.' });
@@ -1214,7 +1671,7 @@ export function createApp(options?: CreateAppOptions) {
         role: 'user',
         content: existingContent
           ? `Refine the following document according to this instruction:\n${String(refinementInstruction || promptText).slice(0, 4000)}\n\nExisting document:\n${String(existingContent).slice(0, 24000)}`
-          : `Write a complete, polished, publication-ready document for the following request:\n${promptText}`,
+          : `Write a complete, polished, publication-ready document for the following request:\n${promptText}${contextBlock}`,
         attachments: Array.isArray(attachments) ? attachments : [],
       });
 
@@ -1245,11 +1702,23 @@ export function createApp(options?: CreateAppOptions) {
 
   // Structured Presentation / PPT Deck Designer & Refiner (supports Luna and Gemini)
   app.post('/api/tools/slides', async (req, res) => {
-    const { model, prompt, slideCount, theme, attachments, existingSlides, refinementInstruction } =
-      req.body ?? {};
+    const {
+      model,
+      prompt,
+      slideCount,
+      theme,
+      attachments,
+      existingSlides,
+      refinementInstruction,
+      conversationContext,
+    } = req.body ?? {};
     const selectedModel = normalizeSelectedModel(model);
     const promptText = typeof prompt === 'string' ? prompt.trim().slice(0, 8000) : '';
     const targetSlides = Math.min(10, Math.max(4, Number(slideCount) || 6));
+    const contextBlock =
+      typeof conversationContext === 'string' && conversationContext.trim().length > 0
+        ? `\n\nRecent conversation context:\n${conversationContext.trim().slice(0, 5000)}`
+        : '';
 
     if (!promptText && !refinementInstruction) {
       res.status(400).json({ error: 'Please describe the presentation topic.' });
@@ -1260,7 +1729,7 @@ export function createApp(options?: CreateAppOptions) {
       const requestBody =
         existingSlides && refinementInstruction
           ? `Revise the following presentation deck to address every review comment cleanly while keeping strong visual variety:\n\nReview comments:\n${String(refinementInstruction).slice(0, 4000)}\n\nCurrent slides JSON:\n${JSON.stringify(existingSlides).slice(0, 24000)}`
-          : `Design a crisp, executive-ready ${targetSlides}-slide presentation deck about:\n${promptText}`;
+          : `Design a crisp, executive-ready ${targetSlides}-slide presentation deck about:\n${promptText}${contextBlock}`;
 
       const userContent = buildOpenAiContent({
         role: 'user',
@@ -1345,13 +1814,25 @@ Start with "title", mix layouts, and end with "closing".`,
 
   // Visual / Vector Artwork & Diagram Studio (supports Luna and Gemini)
   app.post('/api/tools/visual', async (req, res) => {
-    const { model, prompt, style, aspectRatio, existingSvg, refinementInstruction } = req.body ?? {};
+    const {
+      model,
+      prompt,
+      style,
+      aspectRatio,
+      existingSvg,
+      refinementInstruction,
+      conversationContext,
+    } = req.body ?? {};
     const selectedModel = normalizeSelectedModel(model);
     const promptText = typeof prompt === 'string' ? prompt.trim().slice(0, 4000) : '';
     const validRatios = new Set(['1:1', '16:9', '4:3']);
     const ratio = (validRatios.has(aspectRatio) ? aspectRatio : '4:3') as '1:1' | '16:9' | '4:3';
     const chosenStyle =
       typeof style === 'string' && style.trim() ? style.trim().slice(0, 60) : 'Editorial Vector';
+    const contextBlock =
+      typeof conversationContext === 'string' && conversationContext.trim().length > 0
+        ? `\n\nRecent conversation context:\n${conversationContext.trim().slice(0, 4000)}`
+        : '';
 
     if (!promptText && !refinementInstruction) {
       res.status(400).json({ error: 'Please describe the image, illustration, or diagram to create.' });
@@ -1364,7 +1845,7 @@ Start with "title", mix layouts, and end with "closing".`,
     const contentPrompt =
       existingSvg && refinementInstruction
         ? `Update this SVG visual (${chosenStyle} style, viewBox="${viewBox}") to address these review annotations:\n${String(refinementInstruction).slice(0, 4000)}\n\nOriginal request: ${promptText}\n\nExisting SVG:\n${String(existingSvg).slice(0, 18000)}`
-        : `Design a rich, art-directed SVG visual (${chosenStyle} style, viewBox="${viewBox}") for: ${promptText}`;
+        : `Design a rich, art-directed SVG visual (${chosenStyle} style, viewBox="${viewBox}") for: ${promptText}${contextBlock}`;
 
     try {
       const parsed = await callModelJsonCompletion(
@@ -1403,9 +1884,20 @@ Return a JSON object with exact keys:
 
   // Interactive HTML Page / Prototype Builder & Refiner (supports Luna and Gemini)
   app.post('/api/tools/html', async (req, res) => {
-    const { model, prompt, existingHtml, refinementInstruction, attachments } = req.body ?? {};
+    const {
+      model,
+      prompt,
+      existingHtml,
+      refinementInstruction,
+      conversationContext,
+      attachments,
+    } = req.body ?? {};
     const selectedModel = normalizeSelectedModel(model);
     const promptText = typeof prompt === 'string' ? prompt.trim().slice(0, 8000) : '';
+    const contextBlock =
+      typeof conversationContext === 'string' && conversationContext.trim().length > 0
+        ? `\n\nRecent conversation context (use this to understand what prototype the user wants):\n${conversationContext.trim().slice(0, 5000)}`
+        : '';
 
     if (!promptText && !refinementInstruction) {
       res.status(400).json({ error: 'Please describe the HTML page or prototype you want to build.' });
@@ -1416,7 +1908,7 @@ Return a JSON object with exact keys:
       const requestBody =
         existingHtml && refinementInstruction
           ? `Revise the following single-file HTML page to address every review comment cleanly:\n\nReview comments:\n${String(refinementInstruction).slice(0, 4000)}\n\nExisting HTML:\n${String(existingHtml).slice(0, 30000)}`
-          : `Build a polished, responsive, self-contained single-file HTML5 document (with inline <style> and optional vanilla <script> interactivity) for:\n${promptText}`;
+          : `Build a polished, responsive, self-contained single-file HTML5 document (with inline <style> and optional vanilla <script> interactivity) for:\n${promptText}${contextBlock}`;
 
       const userContent = buildOpenAiContent({
         role: 'user',
@@ -1424,7 +1916,7 @@ Return a JSON object with exact keys:
         attachments: Array.isArray(attachments) ? attachments : [],
       });
 
-      const parsed = await callModelJsonCompletion(
+      const rawOutput = await callModelRawCompletion(
         selectedModel,
         `You are a senior frontend designer creating clean, responsive, self-contained HTML5 prototypes, landing cards, interactive tools, and visual pages. Use crisp typography, generous whitespace, modern CSS inside <style>, and lightweight vanilla JS inside <script> when interactivity helps. Do NOT rely on external CDN scripts or broken external image URLs. Never include <base> tags or meta-refresh redirects.
 Return a JSON object with exact keys:
@@ -1433,15 +1925,12 @@ Return a JSON object with exact keys:
 - "summary": string (one concise sentence for the chat thread)
 - "html": string (complete self-contained <!doctype html> document with inline CSS and optional JS)`,
         userContent,
-        options
+        options,
+        { expectJson: true }
       );
 
-      res.json({
-        title: String(parsed.title || 'HTML Prototype').slice(0, 140),
-        subtitle: String(parsed.subtitle || 'Interactive single-file HTML').slice(0, 200),
-        summary: String(parsed.summary || 'Your HTML page is ready in HTML Studio.'),
-        html: sanitizeGeneratedHtml(String(parsed.html || '')),
-      });
+      const extracted = extractHtmlToolPayload(rawOutput, promptText);
+      res.json(extracted);
     } catch (err) {
       const formatted = formatApiError(err);
       res.status(formatted.status).json({ error: formatted.message });

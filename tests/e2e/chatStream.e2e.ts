@@ -64,18 +64,32 @@ async function startFakeUpstream(queue: ScriptedUpstreamTurn[]) {
         const raw = Buffer.concat(chunks).toString('utf8');
         let model = '';
         let userPrompt = '';
+        let isStreaming = true;
         try {
           const parsed = JSON.parse(raw) as {
             model?: string;
+            stream?: boolean;
             messages?: Array<{ role?: string; content?: string }>;
           };
           model = String(parsed.model ?? '');
+          isStreaming = parsed.stream !== false;
           const lastUser = [...(parsed.messages ?? [])]
             .reverse()
             .find((m) => m.role === 'user');
           userPrompt = typeof lastUser?.content === 'string' ? lastUser.content : '';
         } catch {
           // Keep empty metadata if malformed
+        }
+
+        // Background non-streaming title generation calls should not consume streaming chat turns
+        if (!isStreaming) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              choices: [{ message: { content: 'Synthetic Control Topic' } }],
+            })
+          );
+          return;
         }
 
         chatCalls.push({ model, userPrompt });

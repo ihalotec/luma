@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
+  Check,
   ChevronDown,
   ChevronRight,
   ExternalLink,
@@ -8,7 +9,7 @@ import {
   Search,
   Sparkles,
 } from 'lucide-react';
-import type { SearchReference } from '../types/chat';
+import type { ActivityStep, SearchReference } from '../types/chat';
 
 function isSafeHttpUrl(url?: string): boolean {
   if (!url) return false;
@@ -17,7 +18,7 @@ function isSafeHttpUrl(url?: string): boolean {
 }
 
 function formatDuration(ms?: number): string {
-  if (!ms || ms < 500) return 'a moment';
+  if (!ms || ms < 500) return '0.5s';
   const totalSeconds = Math.round(ms / 1000);
   if (totalSeconds < 60) {
     return `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)}s`;
@@ -30,6 +31,8 @@ function formatDuration(ms?: number): string {
 interface AssistantMetaBlocksProps {
   thinking?: string;
   thinkingDurationMs?: number;
+  startedAt?: number;
+  activitySteps?: ActivityStep[];
   searchQueries?: string[];
   references?: SearchReference[];
   isStreaming: boolean;
@@ -41,6 +44,8 @@ interface AssistantMetaBlocksProps {
 export function AssistantMetaBlocks({
   thinking,
   thinkingDurationMs,
+  startedAt,
+  activitySteps,
   searchQueries,
   references,
   isStreaming,
@@ -48,14 +53,34 @@ export function AssistantMetaBlocks({
   referencesDrawerOpen = false,
   onToggleReferencesDrawer,
 }: AssistantMetaBlocksProps) {
-  const [thinkingExpanded, setThinkingExpanded] = useState(false);
+  const [manualExpanded, setManualExpanded] = useState<boolean | null>(null);
   const [localSourcesExpanded, setLocalSourcesExpanded] = useState(false);
+  const [liveElapsedMs, setLiveElapsedMs] = useState<number>(() =>
+    startedAt ? Math.max(0, Date.now() - startedAt) : 0
+  );
 
   const safeRefs = (references ?? []).filter((r) => isSafeHttpUrl(r.url));
   const queries = (searchQueries ?? []).filter((q) => q.trim().length > 0);
-  const isActivelyThinking = isStreaming && !hasAnswerContent && Boolean(thinking);
-  const showThinkingBlock = Boolean(thinking && thinking.trim().length > 0);
-  const showSearchBlock = queries.length > 0 || safeRefs.length > 0;
+  const steps = activitySteps ?? [];
+  const hasThinkingText = Boolean(thinking && thinking.trim().length > 0);
+  const isActivelyWorking =
+    isStreaming && (!hasAnswerContent || steps.some((step) => step.status === 'running'));
+
+  useEffect(() => {
+    if (!isActivelyWorking) return;
+    const anchor = startedAt ?? Date.now();
+    const tick = () => setLiveElapsedMs(Math.max(0, Date.now() - anchor));
+    tick();
+    const timer = window.setInterval(tick, 200);
+    return () => window.clearInterval(timer);
+  }, [isActivelyWorking, startedAt]);
+
+  // Auto-open while actively thinking/researching, auto-collapse once complete unless user toggled manually
+  const isExpanded = manualExpanded !== null ? manualExpanded : isActivelyWorking;
+
+  const showActivityBlock = steps.length > 0 || hasThinkingText || isActivelyWorking;
+  const showSearchedRow = queries.length > 0 && !isExpanded;
+  const showSourcesBlock = safeRefs.length > 0 || showSearchedRow;
 
   const isDrawerOpen = referencesDrawerOpen || localSourcesExpanded;
   const toggleDrawer = () => {
@@ -66,75 +91,210 @@ export function AssistantMetaBlocks({
     }
   };
 
-  if (!showThinkingBlock && !showSearchBlock) {
+  if (!showActivityBlock && !showSourcesBlock) {
     return null;
   }
 
+  const runningStep = [...steps].reverse().find((s) => s.status === 'running');
+  const displayDurationMs = isActivelyWorking
+    ? liveElapsedMs
+    : (thinkingDurationMs ?? (startedAt && liveElapsedMs > 0 ? liveElapsedMs : undefined));
+
+  const summaryLabel = isActivelyWorking
+    ? runningStep?.label || (queries.length > 0 ? 'Researching sources' : 'Thinking & researching')
+    : queries.length > 0
+      ? `Researched ${queries.length} ${queries.length === 1 ? 'query' : 'queries'}`
+      : hasThinkingText
+        ? `Thought for ${formatDuration(displayDurationMs)}`
+        : steps.length > 0
+          ? `Completed ${steps.length} ${steps.length === 1 ? 'step' : 'steps'}`
+          : 'Reasoning complete';
+
+  const summaryMetaParts: string[] = [];
+  if (isActivelyWorking) {
+    summaryMetaParts.push(formatDuration(displayDurationMs));
+  } else if (displayDurationMs && queries.length > 0) {
+    summaryMetaParts.push(formatDuration(displayDurationMs));
+  } else if (displayDurationMs && !hasThinkingText && steps.length > 0) {
+    summaryMetaParts.push(formatDuration(displayDurationMs));
+  }
+  if (safeRefs.length > 0) {
+    summaryMetaParts.push(`${safeRefs.length} ${safeRefs.length === 1 ? 'source' : 'sources'}`);
+  } else if (steps.length > 0 && (hasThinkingText || queries.length > 0)) {
+    summaryMetaParts.push(`${steps.length} ${steps.length === 1 ? 'step' : 'steps'}`);
+  }
+
+  const effectiveSteps: ActivityStep[] =
+    steps.length > 0
+      ? steps
+      : [
+          {
+            id: 'fallback-think',
+            kind: queries.length > 0 ? 'research' : 'think',
+            label: isActivelyWorking ? 'Thinking & analyzing context' : 'Completed analysis',
+            queries: queries.length > 0 ? queries : undefined,
+            status: isActivelyWorking ? 'running' : 'done',
+          },
+        ];
+
   return (
     <div className="mb-3.5 space-y-2.5">
-      {/* Expandable Thinking Disclosure (quiet ChatGPT / Perplexity style) */}
-      {showThinkingBlock && (
-        <div>
+      {/* Perplexity-Style Expandable Live Thinking & Researching Panel */}
+      {showActivityBlock && (
+        <div
+          className={`rounded-xl border transition-colors ${
+            isExpanded
+              ? 'border-neutral-200/90 bg-neutral-50/75 dark:border-neutral-800 dark:bg-[#1B1B1B]/90'
+              : 'border-transparent bg-transparent'
+          }`}
+        >
           <button
             type="button"
-            onClick={() => setThinkingExpanded((prev) => !prev)}
-            aria-expanded={thinkingExpanded}
-            className="group/think inline-flex items-center gap-1.5 rounded-lg py-1 pr-2 text-xs font-medium text-neutral-500 transition-colors hover:text-neutral-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-400 dark:hover:text-neutral-100"
+            onClick={() => setManualExpanded(!isExpanded)}
+            aria-expanded={isExpanded}
+            className={`group/activity flex w-full items-center justify-between gap-3 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 ${
+              isExpanded
+                ? 'px-3.5 py-2.5 text-neutral-800 dark:text-neutral-100'
+                : 'inline-flex w-auto rounded-lg py-1 pr-2 text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100'
+            }`}
           >
-            {isActivelyThinking ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-700 dark:text-teal-400" />
-            ) : (
-              <Sparkles className="h-3.5 w-3.5 text-neutral-400 group-hover/think:text-teal-700 dark:text-neutral-500 dark:group-hover/think:text-teal-400" />
-            )}
-            <span>
-              {isActivelyThinking
-                ? 'Thinking...'
-                : `Thought for ${formatDuration(thinkingDurationMs)}`}
+            <span className="flex min-w-0 items-center gap-2 text-xs font-medium">
+              {isActivelyWorking ? (
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-teal-700 dark:text-teal-400" />
+              ) : (
+                <Sparkles className="h-3.5 w-3.5 shrink-0 text-teal-700/80 group-hover/activity:text-teal-700 dark:text-teal-400/80 dark:group-hover/activity:text-teal-300" />
+              )}
+              <span className="truncate">{summaryLabel}</span>
+              {summaryMetaParts.length > 0 && (
+                <span className="flex shrink-0 items-center gap-1.5 font-mono text-[11px] font-normal text-neutral-400 tabular-nums dark:text-neutral-500">
+                  {summaryMetaParts.map((part) => (
+                    <span key={part} className="inline-flex items-center gap-1.5">
+                      <span aria-hidden="true">·</span>
+                      <span>{part}</span>
+                    </span>
+                  ))}
+                </span>
+              )}
             </span>
-            {thinkingExpanded ? (
-              <ChevronDown className="h-3.5 w-3.5 text-neutral-400" />
-            ) : (
-              <ChevronRight className="h-3.5 w-3.5 text-neutral-400" />
-            )}
+
+            <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-neutral-400 group-hover/activity:text-neutral-600 dark:text-neutral-500 dark:group-hover/activity:text-neutral-300">
+              <span className="hidden sm:inline">{isExpanded ? 'Hide' : 'Details'}</span>
+              {isExpanded ? (
+                <ChevronDown className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronRight className="h-3.5 w-3.5" />
+              )}
+            </span>
           </button>
 
-          {thinkingExpanded && (
-            <div className="mt-1.5 rounded-xl border border-neutral-200/80 bg-neutral-50/80 px-3.5 py-2.5 text-[13px] leading-relaxed text-neutral-600 dark:border-neutral-800 dark:bg-[#1B1B1B] dark:text-neutral-400">
-              <div className="max-h-60 overflow-y-auto whitespace-pre-wrap pr-1">
-                {thinking?.trim()}
-              </div>
+          {isExpanded && (
+            <div className="border-t border-neutral-200/70 px-3.5 pt-3 pb-3.5 dark:border-neutral-800/80">
+              {/* Vertical Perplexity-style step timeline */}
+              <ol className="space-y-3">
+                {effectiveSteps.map((step, idx) => {
+                  const isLastStep = idx === effectiveSteps.length - 1;
+                  const stepQueries =
+                    step.queries && step.queries.length > 0
+                      ? step.queries
+                      : step.kind === 'research' && queries.length > 0
+                        ? queries
+                        : [];
+
+                  return (
+                    <li key={step.id} className="relative flex items-start gap-2.5">
+                      {!isLastStep && (
+                        <span
+                          aria-hidden="true"
+                          className="absolute top-5 -bottom-3 left-[7.5px] w-px bg-neutral-200 dark:bg-neutral-700/80"
+                        />
+                      )}
+                      <span
+                        className={`relative z-10 mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full ${
+                          step.status === 'running'
+                            ? 'text-teal-700 dark:text-teal-400'
+                            : 'bg-neutral-200/80 text-neutral-600 dark:bg-neutral-800 dark:text-neutral-300'
+                        }`}
+                      >
+                        {step.status === 'running' ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Check className="h-2.5 w-2.5 stroke-[2.5]" />
+                        )}
+                      </span>
+
+                      <div className="min-w-0 flex-1">
+                        <p
+                          className={`text-xs leading-snug ${
+                            step.status === 'running'
+                              ? 'font-medium text-neutral-900 dark:text-neutral-100'
+                              : 'font-medium text-neutral-700 dark:text-neutral-300'
+                          }`}
+                        >
+                          {step.label}
+                        </p>
+                        {step.detail && (
+                          <p className="mt-0.5 text-[11px] leading-relaxed text-neutral-500 dark:text-neutral-400">
+                            {step.detail}
+                          </p>
+                        )}
+                        {stepQueries.length > 0 && (
+                          <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-neutral-600 dark:text-neutral-300">
+                            {stepQueries.map((q, qIdx) => (
+                              <span
+                                key={`${step.id}-q-${qIdx}`}
+                                className="inline-flex items-center gap-1"
+                              >
+                                <Search className="h-3 w-3 shrink-0 text-teal-700 dark:text-teal-400" />
+                                <span>{q}</span>
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ol>
+
+              {/* Streamed model reasoning notes when available */}
+              {hasThinkingText && (
+                <div className="mt-3 border-t border-neutral-200/70 pt-2.5 dark:border-neutral-800/80">
+                  <p className="mb-1 text-[11px] font-medium text-neutral-500 dark:text-neutral-400">
+                    Reasoning notes
+                  </p>
+                  <div className="max-h-56 overflow-y-auto pr-1 text-[12.5px] leading-relaxed whitespace-pre-wrap text-neutral-600 dark:text-neutral-400">
+                    {thinking?.trim()}
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
       )}
 
-      {/* Perplexity-Style Searching Queries & Grounded Web References */}
-      {showSearchBlock && (
+      {/* Grounded Web References & Compact Search Summary */}
+      {showSourcesBlock && (
         <div className="rounded-xl border border-neutral-200/80 bg-neutral-50/60 p-3 dark:border-neutral-800 dark:bg-[#1B1B1B]/90">
-          {/* Searching queries row */}
-          {queries.length > 0 && (
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 text-xs text-neutral-500 dark:text-neutral-400">
+          {showSearchedRow && (
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-neutral-500 dark:text-neutral-400">
               <span className="inline-flex items-center gap-1.5 font-medium text-neutral-700 dark:text-neutral-300">
                 <Search className="h-3.5 w-3.5 text-teal-700 dark:text-teal-400" />
                 <span>Searched</span>
               </span>
               {queries.map((q, i) => (
-                <span
-                  key={`${q}-${i}`}
-                  className="inline-flex items-center rounded-md border border-neutral-200/90 bg-white px-2 py-0.5 text-[11px] text-neutral-600 dark:border-neutral-700/80 dark:bg-[#242424] dark:text-neutral-300"
-                >
-                  {q}
+                <span key={`${q}-${i}`} className="inline-flex items-center gap-2 text-[11px] text-neutral-600 dark:text-neutral-300">
+                  {i > 0 && <span aria-hidden="true" className="text-neutral-300 dark:text-neutral-700">·</span>}
+                  <span>{q}</span>
                 </span>
               ))}
             </div>
           )}
 
-          {/* Compact Source Cards Row (Perplexity style) */}
           {safeRefs.length > 0 && (
-            <div className={queries.length > 0 ? 'mt-2.5 border-t border-neutral-200/70 pt-2.5 dark:border-neutral-800/80' : ''}>
+            <div className={showSearchedRow ? 'mt-2.5 border-t border-neutral-200/70 pt-2.5 dark:border-neutral-800/80' : ''}>
               <div className="mb-2 flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold tracking-wide text-neutral-500 uppercase dark:text-neutral-400">
-                  <Globe className="h-3 w-3" />
+                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-neutral-600 dark:text-neutral-300">
+                  <Globe className="h-3.5 w-3.5 text-teal-700 dark:text-teal-400" />
                   <span>Sources ({safeRefs.length})</span>
                 </span>
                 {safeRefs.length > 3 && (
@@ -219,3 +379,4 @@ export function AssistantMetaBlocks({
     </div>
   );
 }
+

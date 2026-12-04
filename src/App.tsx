@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  ActivityStep,
   ArtifactComment,
   Attachment,
   ChatMessage,
@@ -30,11 +31,15 @@ import type {
   WorkspaceView,
 } from './types/chat';
 import {
+  buildConversationContextSummary,
+  completeRunningActivitySteps,
   excludeSkippedPdfs,
   formatArtifactCommentsForChat,
   generateThreadTitle,
   getNextSidebarMode,
+  shouldAutoRenameThread,
   slugifySkillName,
+  upsertActivityStep,
 } from './utils/chatLogic';
 import {
   createDefaultSkills,
@@ -44,6 +49,7 @@ import {
   LONG_SAMPLE_THREAD_ID,
 } from './utils/seedData';
 import {
+  generateConversationTitle,
   generateDocumentTool,
   generateHtmlTool,
   generateSlidesTool,
@@ -246,6 +252,8 @@ export default function App() {
   const prevMessageCountRef = useRef<number>(
     threads.find((t) => t.id === activeThreadId)?.messages.length ?? 0
   );
+  const threadsRef = useRef<ChatThread[]>(threads);
+  threadsRef.current = threads;
 
   const notify = useCallback((message: string) => {
     setToastMessage(message);
@@ -496,6 +504,51 @@ export default function App() {
     setSkippedPdfMessages((previous) => new Set([...previous, messageId]));
   };
 
+  const maybeAutoRenameThread = useCallback(
+    async (
+      sessionThreadId: string | null,
+      temporary: boolean,
+      conversationMessages: ChatMessage[]
+    ) => {
+      if (temporary || !sessionThreadId) return;
+      const targetThread = threadsRef.current.find((t) => t.id === sessionThreadId);
+      if (!targetThread) return;
+      if (
+        !shouldAutoRenameThread({
+          title: targetThread.title,
+          titleLockedByUser: targetThread.titleLockedByUser,
+          messages: conversationMessages,
+        })
+      ) {
+        return;
+      }
+
+      const compactMessages = conversationMessages
+        .filter((m) => !m.error && m.content.trim().length > 0)
+        .slice(-6)
+        .map((m) => ({
+          role: m.role,
+          content: m.content.trim().slice(0, 600),
+        }));
+      if (compactMessages.length === 0) return;
+
+      const generated = await generateConversationTitle({
+        model: settings.model,
+        messages: compactMessages,
+      });
+      if (!generated) return;
+
+      setThreads((prev) =>
+        prev.map((t) => {
+          if (t.id !== sessionThreadId || t.titleLockedByUser) return t;
+          if (t.title === generated) return t;
+          return { ...t, title: generated };
+        })
+      );
+    },
+    [settings.model]
+  );
+
   const runAssistantTurn = useCallback(
     async ({
       sessionThreadId,
@@ -520,67 +573,182 @@ export default function App() {
         lastUser && skippedPdfMessages.has(lastUser.id)
           ? lastUser.attachments ?? []
           : promptAttachments;
+      const conversationContext = buildConversationContextSummary(requestHistory.slice(0, -1));
+
+      const startedAt = Date.now();
+      const studioStepLabel: Record<Exclude<ToolMode, 'chat'>, { label: string; detail: string }> = {
+        doc: {
+          label: 'Drafting structured document',
+          detail: 'Organizing sections, headings, and key takeaways in Doc Studio',
+        },
+        slides: {
+          label: `Designing ${slideCount}-slide presentation`,
+          detail: 'Structuring narrative flow, layouts, and visual hierarchy',
+        },
+        visual: {
+          label: `Designing ${visualAspectRatio} visual artwork`,
+          detail: 'Composing vector geometry, color palette, and clean layout',
+        },
+        html: {
+          label: 'Building interactive HTML prototype',
+          detail: conversationContext
+            ? 'Translating recent conversation context into a self-contained HTML5 page'
+            : 'Writing responsive layout, styling, and interactive script',
+        },
+      };
+
+      const initialSteps: ActivityStep[] =
+        mode === 'chat'
+          ? [
+              {
+                id: 'step-analyze',
+                kind: 'analyze',
+                label: 'Understanding your request',
+                status: 'running',
+              },
+            ]
+          : [
+              {
+                id: 'step-analyze',
+                kind: 'analyze',
+                label: conversationContext
+                  ? 'Reviewing conversation context & request'
+                  : 'Understanding your request',
+                status: 'done',
+              },
+              {
+                id: 'step-tool',
+                kind: 'tool',
+                label: studioStepLabel[mode].label,
+                detail: studioStepLabel[mode].detail,
+                status: 'running',
+              },
+            ];
+
+      updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
+        msgs.map((m) =>
+          m.id === assistantMsgId
+            ? { ...m, startedAt, activitySteps: initialSteps, error: undefined }
+            : m
+        )
+      );
 
       const controller = new AbortController();
       abortRef.current = controller;
       setIsBusy(true);
+
+      let completedAssistantText = '';
+      let turnSucceeded = false;
 
       try {
         if (mode === 'doc') {
           const { summary, artifact } = await generateDocumentTool({
             model: settings.model,
             prompt: promptText,
+            conversationContext,
             attachments: requestAttachments,
             signal: controller.signal,
           });
+          const elapsed = Math.max(300, Date.now() - startedAt);
           updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
             msgs.map((m) =>
-              m.id === assistantMsgId ? { ...m, content: summary, artifact, error: undefined } : m
+              m.id === assistantMsgId
+                ? {
+                    ...m,
+                    content: summary,
+                    artifact,
+                    thinkingDurationMs: elapsed,
+                    activitySteps: completeRunningActivitySteps(m.activitySteps),
+                    error: undefined,
+                  }
+                : m
             )
           );
           setActiveArtifactId(artifact.id);
+          completedAssistantText = `${artifact.title}: ${summary}`;
+          turnSucceeded = true;
         } else if (mode === 'slides') {
           const { summary, artifact } = await generateSlidesTool({
             model: settings.model,
             prompt: promptText,
             slideCount,
+            conversationContext,
             attachments: requestAttachments,
             signal: controller.signal,
           });
+          const elapsed = Math.max(300, Date.now() - startedAt);
           updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
             msgs.map((m) =>
-              m.id === assistantMsgId ? { ...m, content: summary, artifact, error: undefined } : m
+              m.id === assistantMsgId
+                ? {
+                    ...m,
+                    content: summary,
+                    artifact,
+                    thinkingDurationMs: elapsed,
+                    activitySteps: completeRunningActivitySteps(m.activitySteps),
+                    error: undefined,
+                  }
+                : m
             )
           );
           setActiveArtifactId(artifact.id);
+          completedAssistantText = `${artifact.title}: ${summary}`;
+          turnSucceeded = true;
         } else if (mode === 'visual') {
           const { summary, artifact } = await generateVisualTool({
             model: settings.model,
             prompt: promptText,
             aspectRatio: visualAspectRatio,
+            conversationContext,
             signal: controller.signal,
           });
+          const elapsed = Math.max(300, Date.now() - startedAt);
           updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
             msgs.map((m) =>
-              m.id === assistantMsgId ? { ...m, content: summary, artifact, error: undefined } : m
+              m.id === assistantMsgId
+                ? {
+                    ...m,
+                    content: summary,
+                    artifact,
+                    thinkingDurationMs: elapsed,
+                    activitySteps: completeRunningActivitySteps(m.activitySteps),
+                    error: undefined,
+                  }
+                : m
             )
           );
           setActiveArtifactId(artifact.id);
+          completedAssistantText = `${artifact.title}: ${summary}`;
+          turnSucceeded = true;
         } else if (mode === 'html') {
           const { summary, artifact } = await generateHtmlTool({
             model: settings.model,
             prompt: promptText,
+            conversationContext,
             attachments: requestAttachments,
             signal: controller.signal,
           });
+          const elapsed = Math.max(300, Date.now() - startedAt);
           updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
             msgs.map((m) =>
-              m.id === assistantMsgId ? { ...m, content: summary, artifact, error: undefined } : m
+              m.id === assistantMsgId
+                ? {
+                    ...m,
+                    content: summary,
+                    artifact,
+                    thinkingDurationMs: elapsed,
+                    activitySteps: completeRunningActivitySteps(m.activitySteps),
+                    error: undefined,
+                  }
+                : m
             )
           );
           setActiveArtifactId(artifact.id);
+          completedAssistantText = `${artifact.title}: ${summary}`;
+          turnSucceeded = true;
         } else {
           let receivedThought = false;
+          let receivedDuration = false;
           const fullText = await streamChatCompletion({
             messages: requestHistory,
             model: settings.model,
@@ -594,6 +762,15 @@ export default function App() {
             })),
             useWebSearch: true,
             signal: controller.signal,
+            onActivity: (step) => {
+              updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
+                msgs.map((m) =>
+                  m.id === assistantMsgId
+                    ? { ...m, activitySteps: upsertActivityStep(m.activitySteps, step) }
+                    : m
+                )
+              );
+            },
             onThoughtDelta: (thoughtChunk) => {
               receivedThought = true;
               updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
@@ -605,6 +782,7 @@ export default function App() {
               );
             },
             onThinkingDuration: (ms) => {
+              receivedDuration = true;
               updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
                 msgs.map((m) =>
                   m.id === assistantMsgId ? { ...m, thinkingDurationMs: ms } : m
@@ -641,23 +819,66 @@ export default function App() {
               `No response was returned by ${settings.model === 'gemini' ? 'Gemini' : 'Luna'}. Please try again.`
             );
           }
+
+          const totalElapsed = Math.max(300, Date.now() - startedAt);
+          updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
+            msgs.map((m) =>
+              m.id === assistantMsgId
+                ? {
+                    ...m,
+                    thinkingDurationMs: receivedDuration ? m.thinkingDurationMs : totalElapsed,
+                    activitySteps: completeRunningActivitySteps(m.activitySteps),
+                  }
+                : m
+            )
+          );
+          completedAssistantText = fullText;
+          turnSucceeded = true;
         }
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') {
-          // User stopped generation cleanly
+          updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
+            msgs.map((m) =>
+              m.id === assistantMsgId
+                ? { ...m, activitySteps: completeRunningActivitySteps(m.activitySteps) }
+                : m
+            )
+          );
         } else {
           const message = err instanceof Error ? err.message : 'Something went wrong.';
           updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
-            msgs.map((m) => (m.id === assistantMsgId ? { ...m, error: message } : m))
+            msgs.map((m) =>
+              m.id === assistantMsgId
+                ? {
+                    ...m,
+                    activitySteps: completeRunningActivitySteps(m.activitySteps),
+                    error: message,
+                  }
+                : m
+            )
           );
         }
       } finally {
         setIsBusy(false);
         abortRef.current = null;
       }
+
+      if (turnSucceeded && completedAssistantText.trim()) {
+        const snapshotForTitle: ChatMessage[] = [
+          ...requestHistory,
+          {
+            id: assistantMsgId,
+            role: 'assistant',
+            content: completedAssistantText,
+            createdAt: Date.now(),
+          },
+        ];
+        void maybeAutoRenameThread(sessionThreadId, temporary, snapshotForTitle);
+      }
     },
     [
       enabledSkills,
+      maybeAutoRenameThread,
       settings.customInstructions,
       settings.model,
       settings.reasoningMode,
@@ -687,6 +908,7 @@ export default function App() {
       role: 'assistant',
       content: '',
       createdAt: now + 1,
+      startedAt: now + 1,
       toolMode,
     };
 
@@ -750,10 +972,12 @@ export default function App() {
           ? {
               ...m,
               content: '',
+              startedAt: Date.now(),
               thinking: undefined,
               thinkingDurationMs: undefined,
               searchQueries: undefined,
               references: undefined,
+              activitySteps: undefined,
               error: undefined,
             }
           : m
@@ -785,6 +1009,7 @@ export default function App() {
       role: 'assistant',
       content: '',
       createdAt: Date.now(),
+      startedAt: Date.now(),
       toolMode: editedUser.toolMode ?? 'chat',
     };
 
@@ -1210,7 +1435,9 @@ export default function App() {
         }}
         onRenameThread={(id, nextTitle) => {
           setThreads((prev) =>
-            prev.map((t) => (t.id === id ? { ...t, title: nextTitle } : t))
+            prev.map((t) =>
+              t.id === id ? { ...t, title: nextTitle, titleLockedByUser: true } : t
+            )
           );
           notify('Chat renamed');
         }}

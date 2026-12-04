@@ -225,9 +225,12 @@ export function MessageList({
           );
         }
 
-        // Assistant message with expandable thinking, Perplexity-style references & rich UI blocks
+        // Assistant message with expandable Perplexity-style activity, thinking, references & rich UI blocks
         const hasRefs = Boolean(msg.references && msg.references.length > 0);
+        const hasSteps = Boolean(msg.activitySteps && msg.activitySteps.length > 0);
         const hasMeta =
+          hasSteps ||
+          isCurrentlyStreaming ||
           Boolean(msg.thinking) ||
           Boolean(msg.searchQueries && msg.searchQueries.length > 0) ||
           hasRefs;
@@ -242,6 +245,22 @@ export function MessageList({
               <div className="w-full min-w-0 text-neutral-900 dark:text-[#ECECEC]">
                 {msg.error ? (
                   <>
+                    {hasMeta && (
+                      <AssistantMetaBlocks
+                        thinking={msg.thinking}
+                        thinkingDurationMs={msg.thinkingDurationMs}
+                        startedAt={msg.startedAt}
+                        activitySteps={msg.activitySteps}
+                        searchQueries={msg.searchQueries}
+                        references={msg.references}
+                        isStreaming={false}
+                        hasAnswerContent={Boolean(msg.content)}
+                        referencesDrawerOpen={expandedRefsId === msg.id}
+                        onToggleReferencesDrawer={() =>
+                          setExpandedRefsId((prev) => (prev === msg.id ? null : msg.id))
+                        }
+                      />
+                    )}
                     {msg.content && <MarkdownRenderer content={msg.content} />}
                     <div
                       role="alert"
@@ -268,11 +287,13 @@ export function MessageList({
                   </>
                 ) : (
                   <>
-                    {/* Expandable Thinking + Perplexity-style Search & Sources */}
+                    {/* Expandable Perplexity-style Activity, Thinking, Search & Sources */}
                     {hasMeta && (
                       <AssistantMetaBlocks
                         thinking={msg.thinking}
                         thinkingDurationMs={msg.thinkingDurationMs}
+                        startedAt={msg.startedAt}
+                        activitySteps={msg.activitySteps}
                         searchQueries={msg.searchQueries}
                         references={msg.references}
                         isStreaming={isCurrentlyStreaming}
@@ -287,12 +308,7 @@ export function MessageList({
                     {msg.content ? (
                       <MarkdownRenderer content={msg.content} />
                     ) : isCurrentlyStreaming ? (
-                      <div className="space-y-2.5 py-1.5" aria-label="Generating response">
-                        {!hasMeta && (
-                          <p className="text-xs font-medium text-neutral-500 dark:text-neutral-400">
-                            Thinking & searching...
-                          </p>
-                        )}
+                      <div className="space-y-2.5 py-1" aria-label="Generating response">
                         <div className="h-3.5 w-3/4 animate-pulse rounded-md bg-neutral-200/80 dark:bg-neutral-800" />
                         <div className="h-3.5 w-1/2 animate-pulse rounded-md bg-neutral-200/60 dark:bg-neutral-800/80" />
                       </div>

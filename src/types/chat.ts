@@ -134,11 +134,23 @@ export interface SearchReference {
   snippet?: string;
 }
 
+export type ActivityStepKind = 'analyze' | 'skills' | 'research' | 'think' | 'tool' | 'write';
+
+export interface ActivityStep {
+  id: string;
+  kind: ActivityStepKind;
+  label: string;
+  detail?: string;
+  queries?: string[];
+  status: 'running' | 'done';
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
   createdAt: number;
+  startedAt?: number;
   toolMode?: ToolMode;
   attachments?: Attachment[];
   artifact?: StudioArtifact;
@@ -146,12 +158,14 @@ export interface ChatMessage {
   thinkingDurationMs?: number;
   searchQueries?: string[];
   references?: SearchReference[];
+  activitySteps?: ActivityStep[];
   error?: string;
 }
 
 export interface ChatThread {
   id: string;
   title: string;
+  titleLockedByUser?: boolean;
   projectId?: string | null;
   createdAt: number;
   updatedAt: number;

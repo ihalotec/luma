@@ -1,4 +1,5 @@
 import type {
+  ActivityStep,
   ArtifactComment,
   Attachment,
   ChatMessage,
@@ -481,3 +482,92 @@ export function formatSkillMarkdown(skill: {
   const safeDesc = skill.description.replace(/\n+/g, ' ').replace(/"/g, "'");
   return `---\nname: ${skill.slug || slugifySkillName(skill.name)}\ndescription: "${safeDesc}"\n---\n\n# ${skill.name}\n\n${skill.instructions.trim()}\n`;
 }
+
+/** Cleans an AI-generated conversation title into a crisp, single-line sidebar title */
+export function sanitizeConversationTitle(raw: string, fallback = 'New Conversation'): string {
+  let cleaned = raw
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0) ?? '';
+
+  cleaned = cleaned
+    .replace(/^[-*#>\s]+/, '')
+    .replace(/^["'`“”‘’]+|["'`“”‘’]+$/g, '')
+    .replace(/^title\s*:\s*/i, '')
+    .replace(/^["'`“”‘’]+|["'`“”‘’]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .replace(/[.!?:;,\s]+$/, '')
+    .trim();
+
+  if (!cleaned) {
+    return fallback;
+  }
+
+  const bounded = cleaned.length > 56 ? `${cleaned.slice(0, 53).trimEnd()}...` : cleaned;
+  return bounded.charAt(0).toUpperCase() + bounded.slice(1);
+}
+
+/** Decides whether a thread should receive an automatic AI-generated conversation title */
+export function shouldAutoRenameThread(
+  thread: Pick<ChatThread, 'title' | 'titleLockedByUser' | 'messages'>
+): boolean {
+  if (thread.titleLockedByUser) return false;
+  const userMessages = thread.messages.filter(
+    (m) => m.role === 'user' && (m.content.trim().length > 0 || (m.attachments?.length ?? 0) > 0)
+  );
+  if (userMessages.length === 0) return false;
+  return true;
+}
+
+/** Summarizes recent conversation turns so Studio tools understand short follow-ups like "create prototype" */
+export function buildConversationContextSummary(messages: ChatMessage[], maxTurns = 6): string {
+  const relevant = messages
+    .filter((m) => !m.error && (m.content.trim().length > 0 || Boolean(m.artifact)))
+    .slice(-maxTurns);
+
+  if (relevant.length === 0) return '';
+
+  return relevant
+    .map((m) => {
+      const speaker = m.role === 'user' ? 'User' : 'Assistant';
+      const body = m.content.trim().slice(0, 1200);
+      const artifactNote = m.artifact ? ` [Artifact: ${m.artifact.type} — ${m.artifact.title}]` : '';
+      return `${speaker}: ${body}${artifactNote}`.trim();
+    })
+    .join('\n\n')
+    .slice(0, 5000);
+}
+
+/** Inserts or updates a live Perplexity-style activity step in order */
+export function upsertActivityStep(
+  existing: ActivityStep[] | undefined,
+  incoming: ActivityStep
+): ActivityStep[] {
+  const steps = existing ? [...existing] : [];
+  const idx = steps.findIndex((step) => step.id === incoming.id);
+  if (idx === -1) {
+    steps.push(incoming);
+    return steps;
+  }
+  const prev = steps[idx];
+  const mergedQueries =
+    incoming.queries && incoming.queries.length > 0
+      ? Array.from(new Set([...(prev.queries ?? []), ...incoming.queries]))
+      : prev.queries;
+  steps[idx] = {
+    ...prev,
+    ...incoming,
+    queries: mergedQueries,
+  };
+  return steps;
+}
+
+/** Marks any remaining running activity steps as done when a response finishes or stops */
+export function completeRunningActivitySteps(
+  existing: ActivityStep[] | undefined
+): ActivityStep[] | undefined {
+  if (!existing || existing.length === 0) return existing;
+  return existing.map((step) => (step.status === 'running' ? { ...step, status: 'done' } : step));
+}
+

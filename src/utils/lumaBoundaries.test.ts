@@ -1,10 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { createApp } from '../../server';
-import { streamChatCompletion } from '../services/api';
+import { createApp, extractHtmlToolPayload } from '../../server';
+import { generateHtmlTool, streamChatCompletion } from '../services/api';
 import type { Attachment, ChatMessage } from '../types/chat';
-import { excludeSkippedPdfs, validateFileForAttachment } from './chatLogic';
+import {
+  buildConversationContextSummary,
+  completeRunningActivitySteps,
+  excludeSkippedPdfs,
+  sanitizeConversationTitle,
+  shouldAutoRenameThread,
+  upsertActivityStep,
+  validateFileForAttachment,
+} from './chatLogic';
 
 test('attachment validation rejects PDF and accepts plain text', () => {
   assert.match(validateFileForAttachment({ name: 'fixture.PDF', type: '', size: 120 }, 0).error ?? '', /PDF/);
@@ -261,4 +269,191 @@ test('chat API routes model=gemini via GEMINI_API_KEY, rejects PDF, and enforces
   assert.match(eofBody, /interrupted before completion/);
   assert.doesNotMatch(eofBody, /"done":true/);
 });
+
+test('extractHtmlToolPayload accepts JSON, fenced HTML, and raw <!doctype html> without JSON.parse crashes', () => {
+  const fromJson = extractHtmlToolPayload(
+    JSON.stringify({
+      title: 'Extraction Rule Builder',
+      subtitle: 'Interactive modal prototype',
+      summary: 'Built the rule builder prototype.',
+      html: '<!doctype html><html><body><h1>Rule Builder</h1></body></html>',
+    })
+  );
+  assert.equal(fromJson.title, 'Extraction Rule Builder');
+  assert.match(fromJson.html, /<h1>Rule Builder<\/h1>/);
+
+  const fromRawDoctype = extractHtmlToolPayload(
+    '<!doctype html><html><head><title>Rule Builder Prototype</title></head><body><main>Hello</main></body></html>',
+    'create prototype'
+  );
+  assert.equal(fromRawDoctype.title, 'Rule Builder Prototype');
+  assert.match(fromRawDoctype.html, /<main>Hello<\/main>/);
+
+  const fromFenced = extractHtmlToolPayload(
+    'Sure, here is your prototype:\n```html\n<!doctype html><html><body><button>Test</button></body></html>\n```',
+    'create prototype'
+  );
+  assert.equal(fromFenced.title, 'Create prototype');
+  assert.match(fromFenced.html, /<button>Test<\/button>/);
+
+  assert.throws(() => extractHtmlToolPayload('plain text without html or json'), /valid HTML or JSON/);
+});
+
+test('generateHtmlTool surfaces clear error when server returns an HTML gateway error page', async (t) => {
+  const previousFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = previousFetch;
+  });
+
+  globalThis.fetch = async () =>
+    new Response('<!doctype html><html><body><h1>502 Bad Gateway</h1></body></html>', {
+      status: 502,
+      headers: { 'Content-Type': 'text/html' },
+    });
+
+  await assert.rejects(
+    () => generateHtmlTool({ prompt: 'create prototype' }),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /HTML error page \(HTTP 502\)/);
+      assert.doesNotMatch(err.message, /Unexpected token '<'/);
+      return true;
+    }
+  );
+});
+
+test('auto-rename, conversation context, and activity step helpers behave deterministically', () => {
+  assert.equal(
+    sanitizeConversationTitle('<think>reasoning</think>\n"Title: extraction rule prototype."'),
+    'Extraction rule prototype'
+  );
+  assert.equal(sanitizeConversationTitle('   ', 'Fallback Title'), 'Fallback Title');
+
+  assert.equal(
+    shouldAutoRenameThread({
+      title: 'Initial',
+      titleLockedByUser: false,
+      messages: [{ id: 'u1', role: 'user', content: 'Build rule builder', createdAt: 1 }],
+    }),
+    true
+  );
+  assert.equal(
+    shouldAutoRenameThread({
+      title: 'Custom Manual Title',
+      titleLockedByUser: true,
+      messages: [{ id: 'u1', role: 'user', content: 'Build rule builder', createdAt: 1 }],
+    }),
+    false
+  );
+
+  const summary = buildConversationContextSummary([
+    { id: 'u1', role: 'user', content: 'Design an extraction rule modal', createdAt: 1 },
+    { id: 'a1', role: 'assistant', content: 'Here is the spec for the Extraction Rule Builder modal.', createdAt: 2 },
+  ]);
+  assert.match(summary, /User: Design an extraction rule modal/);
+  assert.match(summary, /Extraction Rule Builder modal/);
+
+  let steps = upsertActivityStep(undefined, {
+    id: 'step-research',
+    kind: 'research',
+    label: 'Searching web',
+    queries: ['extraction rule ui'],
+    status: 'running',
+  });
+  steps = upsertActivityStep(steps, {
+    id: 'step-research',
+    kind: 'research',
+    label: 'Searched 2 web queries',
+    queries: ['extraction rule ui', 'mobile capture ux'],
+    status: 'done',
+  });
+  assert.equal(steps.length, 1);
+  assert.deepEqual(steps[0].queries, ['extraction rule ui', 'mobile capture ux']);
+  assert.equal(steps[0].status, 'done');
+
+  const finished = completeRunningActivitySteps([
+    { id: 's1', kind: 'think', label: 'Thinking', status: 'running' },
+  ]);
+  assert.equal(finished?.[0].status, 'done');
+});
+
+test('POST /api/chat/title generates sanitized titles and Gemini stream emits activity, searchQueries, references, and thoughts', async (t) => {
+  const previousGeminiKey = process.env.GEMINI_API_KEY;
+  const app = createApp({
+    geminiApiKey: 'synthetic-gemini-key',
+    geminiStreamOverride: async function* () {
+      yield {
+        candidates: [
+          {
+            groundingMetadata: {
+              webSearchQueries: ['extraction rule ui patterns'],
+              groundingChunks: [
+                { web: { uri: 'https://example.com/rules', title: 'Extraction Rule Patterns' } },
+              ],
+            },
+            content: {
+              parts: [{ text: 'Comparing rule builder interaction patterns.', thought: true }],
+            },
+          },
+        ],
+      };
+      yield {
+        candidates: [
+          {
+            content: { parts: [{ text: 'Use inline condition chips with preview.' }] },
+            finishReason: 'STOP',
+          },
+        ],
+      };
+    },
+  });
+
+  const server = app.listen(0, '127.0.0.1');
+  t.after(() => {
+    if (previousGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = previousGeminiKey;
+    return new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve()))
+    );
+  });
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const origin = 'http://127.0.0.1:' + address.port;
+
+  // Check Gemini stream emits Perplexity-style activity, searchQueries, references, and thoughts
+  const streamRes = await fetch(origin + '/api/chat/stream', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model: 'gemini',
+      useWebSearch: true,
+      messages: [{ role: 'user', content: 'Design an extraction rule modal' }],
+    }),
+  });
+  const body = await streamRes.text();
+  assert.match(body, /"activity":\{/);
+  assert.match(body, /"searchQueries":\["extraction rule ui patterns"\]/);
+  assert.match(body, /"references":\[.*"https:\/\/example\.com\/rules"/);
+  assert.match(body, /"thoughtDelta":"Comparing rule builder interaction patterns\."/);
+  assert.match(body, /"delta":"Use inline condition chips with preview\."/);
+  assert.match(body, /"done":true/);
+
+  // Check /api/chat/title safely returns a sanitized title (falling back gracefully when no live upstream is reachable)
+  const titleRes = await fetch(origin + '/api/chat/title', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model: 'luna',
+      messages: [
+        { role: 'user', content: 'extraction rule builder prototype' },
+        { role: 'assistant', content: 'I built an interactive extraction rule builder modal.' },
+      ],
+    }),
+  });
+  assert.equal(titleRes.status, 200);
+  const titleJson = (await titleRes.json()) as { title?: string };
+  assert.ok(titleJson.title && titleJson.title.length > 0);
+});
+
 
