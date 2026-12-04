@@ -476,7 +476,7 @@ test('browser E2E on Elysia 2 + Bun: Activity & Sources, citations/mobile drawer
                 content: {
                   parts: [
                     {
-                      text: 'Note [1] in plain prose stays unclickable. Elysia 2 serves native Bun streams. Accessible drawers keep mobile sources readable.',
+                      text: 'Note [1] in plain prose stays unclickable. Elysia 2 serves **native Bun streams**. Accessible drawers keep mobile sources readable.\n\nRepeated claim should not gain a chip.\n\nRepeated claim should not gain a chip.',
                     },
                   ],
                 },
@@ -489,6 +489,10 @@ test('browser E2E on Elysia 2 + Bun: Activity & Sources, citations/mobile drawer
                     {
                       segment: { text: 'Accessible drawers keep mobile sources readable.' },
                       groundingChunkIndices: [1],
+                    },
+                    {
+                      segment: { text: 'Repeated claim should not gain a chip.' },
+                      groundingChunkIndices: [0],
                     },
                   ],
                 },
@@ -626,6 +630,10 @@ test('browser E2E on Elysia 2 + Bun: Activity & Sources, citations/mobile drawer
       const geminiProseButtons = geminiArticle.locator('.luma-prose button');
       if ((await geminiProseButtons.count()) !== 2) {
         throw new Error('Expected exactly 2 grounded inline citation buttons, got ' + (await geminiProseButtons.count()));
+      }
+
+      if ((await geminiArticle.getByText('Repeated claim should not gain a chip.', { exact: true }).count()) !== 2) {
+        throw new Error('Both ambiguous claim locations must retain text and remain uncited');
       }
 
       // Activity 1 must still be expanded independently, Gemini Activity starts collapsed
