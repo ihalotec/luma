@@ -9,6 +9,7 @@ import {
   completeRunningActivitySteps,
   excludeSkippedPdfs,
   finalizeActivitySteps,
+  collectUnambiguousClaimSupports,
   resolveClaimCitationInsertions,
   resolveReferencesForSupport,
   sanitizeConversationTitle,
@@ -946,4 +947,17 @@ test('explicit upstream timeout aborts idle provider and surfaces clear error st
   assert.match(text, /did not send data within/i);
   assert.match(text, /"status":"failed"/);
   assert.doesNotMatch(text, /"done":true/);
+});
+
+
+test('citation supports require one whole visible claim in the answer', () => {
+  const support = { id: 'support-1', text: 'Reusable claim.', sourceIds: ['ref-1'] };
+  const index = (...texts: string[]) => collectUnambiguousClaimSupports(
+    texts.map((text, block) => ({ block, text })),
+    [support],
+  );
+  assert.deepEqual([...index('Unrelated.', 'Reusable claim.')], [[1, [support]]]);
+  assert.equal(index('Reusable claim.', 'Reusable claim.').size, 0);
+  assert.equal(index('Reusable claim. Reusable\nclaim.').size, 0);
+  assert.equal(index('NonReusable claim.').size, 0);
 });
