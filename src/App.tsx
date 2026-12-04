@@ -74,6 +74,7 @@ const MAX_STUDIO_WIDTH = 68;
 
 const DEFAULT_SETTINGS: UserSettings = {
   theme: 'light',
+  model: 'luna',
   reasoningMode: 'fast',
   responseTone: 'balanced',
   customInstructions: '',
@@ -527,6 +528,7 @@ export default function App() {
       try {
         if (mode === 'doc') {
           const { summary, artifact } = await generateDocumentTool({
+            model: settings.model,
             prompt: promptText,
             attachments: requestAttachments,
             signal: controller.signal,
@@ -539,6 +541,7 @@ export default function App() {
           setActiveArtifactId(artifact.id);
         } else if (mode === 'slides') {
           const { summary, artifact } = await generateSlidesTool({
+            model: settings.model,
             prompt: promptText,
             slideCount,
             attachments: requestAttachments,
@@ -552,6 +555,7 @@ export default function App() {
           setActiveArtifactId(artifact.id);
         } else if (mode === 'visual') {
           const { summary, artifact } = await generateVisualTool({
+            model: settings.model,
             prompt: promptText,
             aspectRatio: visualAspectRatio,
             signal: controller.signal,
@@ -564,6 +568,7 @@ export default function App() {
           setActiveArtifactId(artifact.id);
         } else if (mode === 'html') {
           const { summary, artifact } = await generateHtmlTool({
+            model: settings.model,
             prompt: promptText,
             attachments: requestAttachments,
             signal: controller.signal,
@@ -578,6 +583,7 @@ export default function App() {
           let receivedThought = false;
           const fullText = await streamChatCompletion({
             messages: requestHistory,
+            model: settings.model,
             reasoningMode: settings.reasoningMode,
             responseTone: settings.responseTone,
             customInstructions: settings.customInstructions,
@@ -631,7 +637,9 @@ export default function App() {
           });
 
           if (!fullText.trim() && !receivedThought) {
-            throw new Error('No response was returned by Luna. Please try again.');
+            throw new Error(
+              `No response was returned by ${settings.model === 'gemini' ? 'Gemini' : 'Luna'}. Please try again.`
+            );
           }
         }
       } catch (err) {
@@ -651,6 +659,7 @@ export default function App() {
     [
       enabledSkills,
       settings.customInstructions,
+      settings.model,
       settings.reasoningMode,
       settings.responseTone,
       skippedPdfMessages,
@@ -806,6 +815,7 @@ export default function App() {
     setIsRefiningStudio(true);
     try {
       const { artifact } = await generateDocumentTool({
+        model: settings.model,
         prompt: doc.title,
         existingContent: doc.content,
         refinementInstruction: instruction,
@@ -827,6 +837,7 @@ export default function App() {
     setIsRefiningStudio(true);
     try {
       const { artifact } = await generateVisualTool({
+        model: settings.model,
         prompt: nextPrompt,
         style: nextStyle || visual.style,
         aspectRatio: visual.aspectRatio,
@@ -896,6 +907,7 @@ export default function App() {
 
       if (artifact.type === 'document') {
         const res = await generateDocumentTool({
+          model: settings.model,
           prompt: artifact.title,
           existingContent: artifact.content,
           refinementInstruction: formattedPrompt,
@@ -904,6 +916,7 @@ export default function App() {
         nextArtifact = res.artifact;
       } else if (artifact.type === 'slides') {
         const res = await generateSlidesTool({
+          model: settings.model,
           prompt: artifact.title,
           slideCount: artifact.slides.length,
           theme: artifact.theme,
@@ -914,6 +927,7 @@ export default function App() {
         nextArtifact = res.artifact;
       } else if (artifact.type === 'visual') {
         const res = await generateVisualTool({
+          model: settings.model,
           prompt: artifact.prompt,
           style: artifact.style,
           aspectRatio: artifact.aspectRatio,
@@ -924,6 +938,7 @@ export default function App() {
         nextArtifact = res.artifact;
       } else {
         const res = await generateHtmlTool({
+          model: settings.model,
           prompt: artifact.title,
           existingHtml: artifact.html,
           refinementInstruction: formattedPrompt,
@@ -1372,6 +1387,8 @@ export default function App() {
                     onChange={setComposerValue}
                     toolMode={toolMode}
                     onToolModeChange={setToolMode}
+                    model={settings.model}
+                    onModelChange={(model) => setSettings((prev) => ({ ...prev, model }))}
                     reasoningMode={settings.reasoningMode}
                     onReasoningModeChange={(mode) =>
                       setSettings((prev) => ({ ...prev, reasoningMode: mode }))
@@ -1489,6 +1506,8 @@ export default function App() {
                     onChange={setComposerValue}
                     toolMode={toolMode}
                     onToolModeChange={setToolMode}
+                    model={settings.model}
+                    onModelChange={(model) => setSettings((prev) => ({ ...prev, model }))}
                     reasoningMode={settings.reasoningMode}
                     onReasoningModeChange={(mode) =>
                       setSettings((prev) => ({ ...prev, reasoningMode: mode }))

@@ -155,3 +155,110 @@ test('browser client preserves partial text and rejects EOF without a complete t
   payload += 'data: {"done":true}\n\n';
   assert.equal(await streamChatCompletion(args), 'partial');
 });
+
+test('chat API routes model=gemini via GEMINI_API_KEY, rejects PDF, and enforces STOP completion', async (t) => {
+  const previousGeminiKey = process.env.GEMINI_API_KEY;
+  let geminiCalls = 0;
+  let plannedChunks: Array<{
+    candidates: Array<{
+      finishReason?: string;
+      content?: { parts: Array<{ text: string; thought?: boolean }> };
+    }>;
+  }> = [];
+
+  const app = createApp({
+    geminiStreamOverride: async function* ({ model }) {
+      geminiCalls += 1;
+      assert.equal(model, 'gemini-4-hydrogen');
+      for (const chunk of plannedChunks) {
+        yield chunk;
+      }
+    },
+  });
+  const server = app.listen(0, '127.0.0.1');
+  t.after(() => {
+    if (previousGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = previousGeminiKey;
+    return new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve()))
+    );
+  });
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const origin = 'http://127.0.0.1:' + address.port;
+
+  const readDeltas = (events: string) =>
+    events
+      .split('\n\n')
+      .filter((frame) => frame.startsWith('data: '))
+      .map((frame) => (JSON.parse(frame.slice(6)) as { delta?: string }).delta ?? '')
+      .join('');
+
+  const send = (body: unknown) =>
+    fetch(origin + '/api/chat/stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+  delete process.env.GEMINI_API_KEY;
+  const healthBefore = (await (await fetch(origin + '/api/health')).json()) as {
+    models: { luna: { id: string; configured: boolean }; gemini: { id: string; configured: boolean } };
+  };
+  assert.equal(healthBefore.models.gemini.id, 'gemini-4-hydrogen');
+  assert.equal(healthBefore.models.gemini.configured, false);
+
+  const missingKey = await send({ model: 'gemini', messages: [{ role: 'user', content: 'hi' }] });
+  assert.equal(missingKey.status, 503);
+  assert.match((await missingKey.json()).error, /GEMINI_API_KEY/);
+  assert.equal(geminiCalls, 0);
+
+  process.env.GEMINI_API_KEY = 'synthetic-gemini-key';
+  const healthAfter = (await (await fetch(origin + '/api/health')).json()) as {
+    models: { gemini: { configured: boolean } };
+  };
+  assert.equal(healthAfter.models.gemini.configured, true);
+
+  const pdf = { name: 'fixture.pdf', mimeType: 'application/pdf', base64Data: 'JVBERi0=' };
+  const pdfRejected = await send({
+    model: 'gemini',
+    messages: [{ role: 'user', content: 'read pdf', attachments: [pdf] }],
+  });
+  assert.equal(pdfRejected.status, 415);
+  assert.match((await pdfRejected.json()).error, /TXT or Markdown/);
+  assert.equal(geminiCalls, 0);
+
+  plannedChunks = [
+    { candidates: [{ content: { parts: [{ text: 'Hello from ' }] } }] },
+    { candidates: [{ content: { parts: [{ text: 'Gemini!' }] }, finishReason: 'STOP' }] },
+  ];
+  const completeBody = await (
+    await send({ model: 'gemini', messages: [{ role: 'user', content: 'say hi' }] })
+  ).text();
+  assert.equal(readDeltas(completeBody), 'Hello from Gemini!');
+  assert.match(completeBody, /"done":true/);
+  assert.doesNotMatch(completeBody, /"error":/);
+  assert.equal(geminiCalls, 1);
+
+  plannedChunks = [
+    { candidates: [{ content: { parts: [{ text: 'Truncated' }] }, finishReason: 'MAX_TOKENS' }] },
+  ];
+  const maxTokensBody = await (
+    await send({ model: 'gemini', messages: [{ role: 'user', content: 'long answer' }] })
+  ).text();
+  assert.equal(readDeltas(maxTokensBody), 'Truncated');
+  assert.match(maxTokensBody, /interrupted before completion/);
+  assert.doesNotMatch(maxTokensBody, /"done":true/);
+
+  plannedChunks = [
+    { candidates: [{ content: { parts: [{ text: 'Abrupt EOF' }] } }] },
+  ];
+  const eofBody = await (
+    await send({ model: 'gemini', messages: [{ role: 'user', content: 'eof' }] })
+  ).text();
+  assert.equal(readDeltas(eofBody), 'Abrupt EOF');
+  assert.match(eofBody, /interrupted before completion/);
+  assert.doesNotMatch(eofBody, /"done":true/);
+});
+

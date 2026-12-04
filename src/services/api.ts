@@ -1,6 +1,7 @@
 import type {
   Attachment,
   ChatMessage,
+  ChatModelId,
   DocumentArtifact,
   HtmlArtifact,
   ReasoningMode,
@@ -14,6 +15,7 @@ import type {
 
 interface StreamChatParams {
   messages: ChatMessage[];
+  model?: ChatModelId;
   reasoningMode: ReasoningMode;
   responseTone: ResponseTone;
   customInstructions: string;
@@ -39,6 +41,7 @@ function serializeAttachments(attachments?: Attachment[]) {
 
 export async function streamChatCompletion({
   messages,
+  model = 'luna',
   reasoningMode,
   responseTone,
   customInstructions,
@@ -61,6 +64,7 @@ export async function streamChatCompletion({
         content: m.content,
         attachments: serializeAttachments(m.attachments),
       })),
+      model,
       reasoningMode,
       responseTone,
       customInstructions,
@@ -164,6 +168,7 @@ export async function streamChatCompletion({
 }
 
 export async function generateDocumentTool(params: {
+  model?: ChatModelId;
   prompt: string;
   existingContent?: string;
   refinementInstruction?: string;
@@ -175,6 +180,7 @@ export async function generateDocumentTool(params: {
     headers: { 'Content-Type': 'application/json' },
     signal: params.signal,
     body: JSON.stringify({
+      model: params.model ?? 'luna',
       prompt: params.prompt,
       existingContent: params.existingContent,
       refinementInstruction: params.refinementInstruction,
@@ -202,6 +208,7 @@ export async function generateDocumentTool(params: {
 }
 
 export async function generateSlidesTool(params: {
+  model?: ChatModelId;
   prompt: string;
   slideCount?: number;
   theme?: SlideThemeId;
@@ -215,6 +222,7 @@ export async function generateSlidesTool(params: {
     headers: { 'Content-Type': 'application/json' },
     signal: params.signal,
     body: JSON.stringify({
+      model: params.model ?? 'luna',
       prompt: params.prompt,
       slideCount: params.slideCount,
       theme: params.theme,
@@ -244,6 +252,7 @@ export async function generateSlidesTool(params: {
 }
 
 export async function generateVisualTool(params: {
+  model?: ChatModelId;
   prompt: string;
   style?: string;
   aspectRatio?: '1:1' | '16:9' | '4:3';
@@ -256,6 +265,7 @@ export async function generateVisualTool(params: {
     headers: { 'Content-Type': 'application/json' },
     signal: params.signal,
     body: JSON.stringify({
+      model: params.model ?? 'luna',
       prompt: params.prompt,
       style: params.style,
       aspectRatio: params.aspectRatio,
@@ -286,6 +296,7 @@ export async function generateVisualTool(params: {
 }
 
 export async function generateHtmlTool(params: {
+  model?: ChatModelId;
   prompt: string;
   existingHtml?: string;
   refinementInstruction?: string;
@@ -297,6 +308,7 @@ export async function generateHtmlTool(params: {
     headers: { 'Content-Type': 'application/json' },
     signal: params.signal,
     body: JSON.stringify({
+      model: params.model ?? 'luna',
       prompt: params.prompt,
       existingHtml: params.existingHtml,
       refinementInstruction: params.refinementInstruction,

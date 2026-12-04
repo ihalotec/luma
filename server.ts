@@ -2,6 +2,7 @@ import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
+import { GoogleGenAI } from '@google/genai';
 import { sanitizeSvgMarkup } from './src/utils/svgSanitizer';
 
 dotenv.config();
@@ -12,12 +13,71 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const DEFAULT_LLM_BASE_URL = 'https://dashboard.ccs.halotec.my.id/v1';
 const LOCKED_MODEL = 'luna';
+const GEMINI_MODEL = 'gemini-4-hydrogen';
+
+export type SelectedModelId = 'luna' | 'gemini';
+
+export interface GeminiStreamChunkLike {
+  text?: string;
+  candidates?: Array<{
+    finishReason?: string | null;
+    content?: {
+      parts?: Array<{
+        text?: string;
+        thought?: boolean;
+      }>;
+    };
+  }>;
+}
 
 export interface CreateAppOptions {
   /** Test-only override allowing a local loopback fake upstream without weakening env SSRF checks. */
   upstreamBaseUrl?: string;
   /** Test-only override so automated tests never require or mutate real API keys. */
   apiKey?: string;
+  /** Test-only override for GEMINI_API_KEY. */
+  geminiApiKey?: string;
+  /** Test-only override for Gemini streaming so unit tests never call external APIs. */
+  geminiStreamOverride?: (params: {
+    model: string;
+    systemInstruction: string;
+    contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> }>;
+  }) => AsyncIterable<GeminiStreamChunkLike> | Promise<AsyncIterable<GeminiStreamChunkLike>>;
+}
+
+function normalizeSelectedModel(raw: unknown): SelectedModelId {
+  return raw === 'gemini' ? 'gemini' : 'luna';
+}
+
+function getGeminiApiKey(options?: CreateAppOptions): string {
+  const apiKey = (options?.geminiApiKey || process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) {
+    const err = new Error(
+      'GEMINI_API_KEY is not configured. Add your Gemini API key in Settings > Secrets to use Gemini.'
+    ) as Error & { statusCode?: number };
+    err.statusCode = 503;
+    throw err;
+  }
+  return apiKey;
+}
+
+function createGeminiClient(apiKey: string): GoogleGenAI {
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+function normalizeGeminiFinishReason(reason: unknown): string | undefined {
+  if (typeof reason !== 'string' || !reason) return undefined;
+  const upper = reason.toUpperCase();
+  if (upper === 'STOP') return 'stop';
+  if (upper === 'MAX_TOKENS') return 'length';
+  return upper.toLowerCase();
 }
 
 function chatTerminalFrame(finishReason: unknown, sawDoneMarker = false) {
@@ -249,6 +309,32 @@ function sanitizeGeneratedHtml(rawHtml: string): string {
   return stripped;
 }
 
+function unwrapNestedErrorMessage(raw: string): string {
+  let current = raw.trim();
+  for (let depth = 0; depth < 4; depth += 1) {
+    if (!current.startsWith('{')) break;
+    try {
+      const parsed = JSON.parse(current) as {
+        message?: unknown;
+        error?: { message?: unknown } | string;
+      };
+      const next =
+        typeof parsed.error === 'string'
+          ? parsed.error
+          : typeof parsed.error?.message === 'string'
+            ? parsed.error.message
+            : typeof parsed.message === 'string'
+              ? parsed.message
+              : null;
+      if (!next || next === current) break;
+      current = next.trim();
+    } catch {
+      break;
+    }
+  }
+  return current || 'Unexpected server error.';
+}
+
 function formatApiError(err: unknown): { status: number; message: string } {
   const status =
     typeof err === 'object' && err !== null && 'statusCode' in err
@@ -257,12 +343,15 @@ function formatApiError(err: unknown): { status: number; message: string } {
         ? Number((err as { status?: number }).status) || 500
         : 500;
 
-  const rawMsg = err instanceof Error ? err.message : 'Unexpected server error.';
+  const rawMsg = unwrapNestedErrorMessage(
+    err instanceof Error ? err.message : 'Unexpected server error.'
+  );
 
   if (status === 401 || status === 403) {
     return {
       status,
-      message: 'API key was rejected by the upstream endpoint. Verify LLM_API_KEY in Settings > Secrets.',
+      message:
+        'API key was rejected by the model provider. Verify your LLM_API_KEY or GEMINI_API_KEY in Settings > Secrets.',
     };
   }
   if (status === 429) {
@@ -449,6 +538,65 @@ function extractJsonObject(rawText: string): Record<string, unknown> {
   throw new Error('The model returned an unexpected non-JSON format. Please try again.');
 }
 
+function openAiContentToGeminiParts(
+  content: string | OpenAiContentPart[]
+): Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> {
+  if (typeof content === 'string') {
+    return content ? [{ text: content }] : [];
+  }
+  const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+  for (const part of content) {
+    if (part.type === 'text' && part.text) {
+      parts.push({ text: part.text });
+    } else if (part.type === 'image_url' && part.image_url?.url) {
+      const match = /^data:([^;]+);base64,(.+)$/i.exec(part.image_url.url);
+      if (match) {
+        parts.push({
+          inlineData: {
+            mimeType: match[1],
+            data: match[2],
+          },
+        });
+      }
+    }
+  }
+  return parts;
+}
+
+async function callGeminiJsonCompletion(
+  systemPrompt: string,
+  userContent: string | OpenAiContentPart[],
+  options?: CreateAppOptions
+): Promise<Record<string, unknown>> {
+  const apiKey = getGeminiApiKey(options);
+  const ai = createGeminiClient(apiKey);
+  const parts = openAiContentToGeminiParts(userContent);
+
+  const response = await ai.models.generateContent({
+    model: GEMINI_MODEL,
+    contents: [{ role: 'user', parts }],
+    config: {
+      systemInstruction: `${systemPrompt}\n\nRespond with a single valid JSON object only.`,
+      responseMimeType: 'application/json',
+    },
+  });
+
+  const text = response.text ?? '';
+  return extractJsonObject(text);
+}
+
+async function callModelJsonCompletion(
+  selectedModel: SelectedModelId,
+  systemPrompt: string,
+  userContent: string | OpenAiContentPart[],
+  options?: CreateAppOptions
+): Promise<Record<string, unknown>> {
+  if (selectedModel === 'gemini') {
+    return callGeminiJsonCompletion(systemPrompt, userContent, options);
+  }
+  return callLunaJsonCompletion(systemPrompt, userContent, options);
+}
+
 async function callLunaJsonCompletion(
   systemPrompt: string,
   userContent: string | OpenAiContentPart[],
@@ -555,12 +703,20 @@ export function createApp(options?: CreateAppOptions) {
     options?.apiKey?.trim() || getLlmApiKey();
 
   app.get('/api/health', (_req, res) => {
+    const lunaConfigured = Boolean(
+      options?.apiKey?.trim() || (process.env.LLM_API_KEY || process.env.OPENAI_API_KEY || '').trim()
+    );
+    const geminiConfigured = Boolean(
+      options?.geminiApiKey?.trim() || (process.env.GEMINI_API_KEY || '').trim()
+    );
     res.json({
       ok: true,
       model: LOCKED_MODEL,
-      configured: Boolean(
-        options?.apiKey?.trim() || (process.env.LLM_API_KEY || process.env.OPENAI_API_KEY || '').trim()
-      ),
+      configured: lunaConfigured,
+      models: {
+        luna: { id: LOCKED_MODEL, configured: lunaConfigured },
+        gemini: { id: GEMINI_MODEL, configured: geminiConfigured },
+      },
     });
   });
 
@@ -577,9 +733,10 @@ export function createApp(options?: CreateAppOptions) {
     }
   });
 
-  // Streaming chat endpoint — strictly routes through the OpenAI-compatible proxy using only `luna`
+  // Streaming chat endpoint — supports Luna (OpenAI-compatible proxy) and Gemini (@google/genai)
   app.post('/api/chat/stream', async (req, res) => {
-    const { messages, responseTone, customInstructions, activeSkills } = req.body ?? {};
+    const { messages, model, responseTone, customInstructions, activeSkills } = req.body ?? {};
+    const selectedModel = normalizeSelectedModel(model);
 
     if (!Array.isArray(messages) || messages.length === 0) {
       res.status(400).json({ error: 'At least one message is required.' });
@@ -591,10 +748,16 @@ export function createApp(options?: CreateAppOptions) {
       res.status(415).json({ error: PDF_NOT_SUPPORTED });
       return;
     }
+
+    const systemInstruction = buildSystemInstruction(
+      responseTone,
+      customInstructions,
+      activeSkills
+    );
     const openAiMessages: OpenAiMessage[] = [
       {
         role: 'system',
-        content: buildSystemInstruction(responseTone, customInstructions, activeSkills),
+        content: systemInstruction,
       },
     ];
 
@@ -613,6 +776,108 @@ export function createApp(options?: CreateAppOptions) {
 
     if (openAiMessages.length <= 1) {
       res.status(400).json({ error: 'Message content cannot be empty.' });
+      return;
+    }
+
+    // Gemini server-side streaming branch (@google/genai)
+    if (selectedModel === 'gemini') {
+      let geminiApiKey: string;
+      try {
+        geminiApiKey = getGeminiApiKey(options);
+      } catch (err) {
+        const formatted = formatApiError(err);
+        res.status(formatted.status).json({ error: formatted.message });
+        return;
+      }
+
+      const geminiContents = openAiMessages
+        .slice(1)
+        .map((m) => ({
+          role: (m.role === 'assistant' ? 'model' : 'user') as 'user' | 'model',
+          parts: openAiContentToGeminiParts(m.content),
+        }))
+        .filter((entry) => entry.parts.length > 0);
+
+      let clientDisconnected = false;
+      res.on('close', () => {
+        if (!res.writableEnded) {
+          clientDisconnected = true;
+        }
+      });
+
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.flushHeaders?.();
+
+      let thoughtStartMs: number | null = null;
+      let thoughtFinishedSent = false;
+      const emitGeminiThinkingDone = () => {
+        if (thoughtStartMs !== null && !thoughtFinishedSent && !res.writableEnded) {
+          thoughtFinishedSent = true;
+          res.write(
+            `data: ${JSON.stringify({ thinkingDurationMs: Math.max(300, Date.now() - thoughtStartMs) })}\n\n`
+          );
+        }
+      };
+
+      try {
+        const stream = options?.geminiStreamOverride
+          ? await options.geminiStreamOverride({
+              model: GEMINI_MODEL,
+              systemInstruction,
+              contents: geminiContents,
+            })
+          : await createGeminiClient(geminiApiKey).models.generateContentStream({
+              model: GEMINI_MODEL,
+              contents: geminiContents,
+              config: {
+                systemInstruction,
+              },
+            });
+
+        let finishReason: string | undefined;
+
+        for await (const chunk of stream) {
+          if (clientDisconnected || res.writableEnded) break;
+          const candidate = chunk.candidates?.[0];
+          const normalizedReason = normalizeGeminiFinishReason(candidate?.finishReason);
+          if (normalizedReason) finishReason = normalizedReason;
+
+          const parts = candidate?.content?.parts;
+          if (Array.isArray(parts) && parts.length > 0) {
+            for (const part of parts) {
+              if (!part?.text) continue;
+              if (part.thought) {
+                if (thoughtStartMs === null) thoughtStartMs = Date.now();
+                res.write(`data: ${JSON.stringify({ thoughtDelta: part.text })}\n\n`);
+              } else {
+                emitGeminiThinkingDone();
+                res.write(`data: ${JSON.stringify({ delta: part.text })}\n\n`);
+              }
+            }
+          } else if (typeof chunk.text === 'string' && chunk.text.length > 0) {
+            emitGeminiThinkingDone();
+            res.write(`data: ${JSON.stringify({ delta: chunk.text })}\n\n`);
+          }
+        }
+
+        emitGeminiThinkingDone();
+        if (!res.writableEnded) {
+          res.write(`data: ${JSON.stringify(chatTerminalFrame(finishReason))}\n\n`);
+          res.end();
+        }
+      } catch (err) {
+        if (clientDisconnected) {
+          if (!res.writableEnded) res.end();
+          return;
+        }
+        const formatted = formatApiError(err);
+        if (!res.writableEnded) {
+          res.write(`data: ${JSON.stringify({ error: formatted.message })}\n\n`);
+          res.end();
+        }
+      }
       return;
     }
 
@@ -933,9 +1198,10 @@ export function createApp(options?: CreateAppOptions) {
     }
   });
 
-  // Structured Document Studio generator / refiner (model locked to `luna`)
+  // Structured Document Studio generator / refiner (supports Luna and Gemini)
   app.post('/api/tools/document', async (req, res) => {
-    const { prompt, existingContent, refinementInstruction, attachments } = req.body ?? {};
+    const { model, prompt, existingContent, refinementInstruction, attachments } = req.body ?? {};
+    const selectedModel = normalizeSelectedModel(model);
     const promptText = typeof prompt === 'string' ? prompt.trim().slice(0, 8000) : '';
 
     if (!promptText && !refinementInstruction) {
@@ -952,7 +1218,8 @@ export function createApp(options?: CreateAppOptions) {
         attachments: Array.isArray(attachments) ? attachments : [],
       });
 
-      const parsed = await callLunaJsonCompletion(
+      const parsed = await callModelJsonCompletion(
+        selectedModel,
         `You are an expert editor and document writer. Return a JSON object with exact keys:
 - "title": string (clear document title)
 - "subtitle": string (short 1-line subtitle or metadata line)
@@ -976,10 +1243,11 @@ export function createApp(options?: CreateAppOptions) {
     }
   });
 
-  // Structured Presentation / PPT Deck Designer & Refiner (model locked to `luna`)
+  // Structured Presentation / PPT Deck Designer & Refiner (supports Luna and Gemini)
   app.post('/api/tools/slides', async (req, res) => {
-    const { prompt, slideCount, theme, attachments, existingSlides, refinementInstruction } =
+    const { model, prompt, slideCount, theme, attachments, existingSlides, refinementInstruction } =
       req.body ?? {};
+    const selectedModel = normalizeSelectedModel(model);
     const promptText = typeof prompt === 'string' ? prompt.trim().slice(0, 8000) : '';
     const targetSlides = Math.min(10, Math.max(4, Number(slideCount) || 6));
 
@@ -1000,7 +1268,8 @@ export function createApp(options?: CreateAppOptions) {
         attachments: Array.isArray(attachments) ? attachments : [],
       });
 
-      const parsed = await callLunaJsonCompletion(
+      const parsed = await callModelJsonCompletion(
+        selectedModel,
         `You are a presentation designer. Return a JSON object with exact keys:
 - "title": string
 - "subtitle": string
@@ -1074,9 +1343,10 @@ Start with "title", mix layouts, and end with "closing".`,
     }
   });
 
-  // Visual / Vector Artwork & Diagram Studio (model locked to `luna`)
+  // Visual / Vector Artwork & Diagram Studio (supports Luna and Gemini)
   app.post('/api/tools/visual', async (req, res) => {
-    const { prompt, style, aspectRatio, existingSvg, refinementInstruction } = req.body ?? {};
+    const { model, prompt, style, aspectRatio, existingSvg, refinementInstruction } = req.body ?? {};
+    const selectedModel = normalizeSelectedModel(model);
     const promptText = typeof prompt === 'string' ? prompt.trim().slice(0, 4000) : '';
     const validRatios = new Set(['1:1', '16:9', '4:3']);
     const ratio = (validRatios.has(aspectRatio) ? aspectRatio : '4:3') as '1:1' | '16:9' | '4:3';
@@ -1097,7 +1367,8 @@ Start with "title", mix layouts, and end with "closing".`,
         : `Design a rich, art-directed SVG visual (${chosenStyle} style, viewBox="${viewBox}") for: ${promptText}`;
 
     try {
-      const parsed = await callLunaJsonCompletion(
+      const parsed = await callModelJsonCompletion(
+        selectedModel,
         `You are a senior visual designer crafting clean, refined SVG artwork and diagrams. Produce valid, self-contained <svg xmlns="http://www.w3.org/2000/svg" viewBox="${viewBox}"> markup with layered gradients, geometric composition, balanced whitespace, and cohesive color harmony (4-5 colors). NEVER include <script>, <foreignObject>, external URLs, or event handlers.
 Return a JSON object with exact keys:
 - "title": string (short 2-5 word artwork title)
@@ -1130,9 +1401,10 @@ Return a JSON object with exact keys:
     }
   });
 
-  // Interactive HTML Page / Prototype Builder & Refiner (model locked to `luna`)
+  // Interactive HTML Page / Prototype Builder & Refiner (supports Luna and Gemini)
   app.post('/api/tools/html', async (req, res) => {
-    const { prompt, existingHtml, refinementInstruction, attachments } = req.body ?? {};
+    const { model, prompt, existingHtml, refinementInstruction, attachments } = req.body ?? {};
+    const selectedModel = normalizeSelectedModel(model);
     const promptText = typeof prompt === 'string' ? prompt.trim().slice(0, 8000) : '';
 
     if (!promptText && !refinementInstruction) {
@@ -1152,7 +1424,8 @@ Return a JSON object with exact keys:
         attachments: Array.isArray(attachments) ? attachments : [],
       });
 
-      const parsed = await callLunaJsonCompletion(
+      const parsed = await callModelJsonCompletion(
+        selectedModel,
         `You are a senior frontend designer creating clean, responsive, self-contained HTML5 prototypes, landing cards, interactive tools, and visual pages. Use crisp typography, generous whitespace, modern CSS inside <style>, and lightweight vanilla JS inside <script> when interactivity helps. Do NOT rely on external CDN scripts or broken external image URLs. Never include <base> tags or meta-refresh redirects.
 Return a JSON object with exact keys:
 - "title": string (short descriptive page title)

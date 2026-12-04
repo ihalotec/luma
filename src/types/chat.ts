@@ -159,8 +159,11 @@ export interface ChatThread {
   messages: ChatMessage[];
 }
 
+export type ChatModelId = 'luna' | 'gemini';
+
 export interface UserSettings {
   theme: 'light' | 'dark';
+  model: ChatModelId;
   reasoningMode: ReasoningMode;
   responseTone: ResponseTone;
   customInstructions: string;

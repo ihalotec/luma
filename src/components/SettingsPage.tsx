@@ -8,7 +8,7 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import type { ResponseTone, UserSettings } from '../types/chat';
+import type { ChatModelId, ResponseTone, UserSettings } from '../types/chat';
 
 type SettingsSection = 'general' | 'personalization' | 'data';
 
@@ -164,18 +164,38 @@ export function SettingsPage({
                   </div>
 
                   {/* Active model */}
-                  <div className="flex flex-col gap-2 py-5 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="flex flex-col gap-3 py-5 sm:flex-row sm:items-center sm:justify-between">
                     <div className="min-w-0">
                       <p className="text-sm font-medium text-neutral-900 dark:text-neutral-100">
                         Active model
                       </p>
                       <p className="mt-0.5 text-xs text-neutral-500 dark:text-neutral-400">
-                        All chat and studio requests are routed exclusively to luna
+                        Choose between luna (LLM_API_KEY) and Gemini (GEMINI_API_KEY in Settings &gt;
+                        Secrets)
                       </p>
                     </div>
-                    <span className="shrink-0 font-mono text-sm font-medium text-neutral-700 dark:text-neutral-200">
-                      luna
-                    </span>
+                    <div className="inline-flex w-fit shrink-0 rounded-xl bg-neutral-100 p-1 dark:bg-neutral-800">
+                      {(
+                        [
+                          { id: 'luna', label: 'luna' },
+                          { id: 'gemini', label: 'Gemini' },
+                        ] as Array<{ id: ChatModelId; label: string }>
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => onUpdateSettings({ model: opt.id })}
+                          aria-pressed={settings.model === opt.id}
+                          className={`rounded-lg px-3.5 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
+                            settings.model === opt.id
+                              ? 'bg-white text-neutral-900 shadow-xs dark:bg-[#2F2F2F] dark:text-white'
+                              : 'text-neutral-600 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-white'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 </div>
               </section>
