@@ -637,7 +637,7 @@ export function ChatComposer({
               ref={fileInputRef}
               type="file"
               multiple
-              accept="image/png,image/jpeg,image/webp,image/gif,application/pdf,.txt,.md,.csv,.json"
+              accept="image/png,image/jpeg,image/webp,image/gif,.txt,.md,.csv,.json"
               className="hidden"
               onChange={(e) => {
                 if (e.target.files?.length) {

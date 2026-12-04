@@ -13,12 +13,24 @@ const PORT = Number(process.env.PORT || 3000);
 const DEFAULT_LLM_BASE_URL = 'https://dashboard.ccs.halotec.my.id/v1';
 const LOCKED_MODEL = 'luna';
 
+export interface CreateAppOptions {
+  /** Test-only override allowing a local loopback fake upstream without weakening env SSRF checks. */
+  upstreamBaseUrl?: string;
+  /** Test-only override so automated tests never require or mutate real API keys. */
+  apiKey?: string;
+}
+
+function chatTerminalFrame(finishReason: unknown, sawDoneMarker = false) {
+  return finishReason === 'stop' || (finishReason === undefined && sawDoneMarker)
+    ? { done: true }
+    : { error: 'Response was interrupted before completion. Please try again.' };
+}
+
 const ALLOWED_MIME_TYPES = new Set([
   'image/png',
   'image/jpeg',
   'image/webp',
   'image/gif',
-  'application/pdf',
   'text/plain',
   'text/markdown',
   'text/csv',
@@ -287,7 +299,25 @@ interface OpenAiMessage {
   content: string | OpenAiContentPart[];
 }
 
+function usesPdfAttachment(msg: IncomingMessage): boolean {
+  return (
+    Array.isArray(msg?.attachments) &&
+    msg.attachments.some(
+      (attachment) =>
+        (typeof attachment?.mimeType === 'string' &&
+          attachment.mimeType.trim().toLowerCase() === 'application/pdf') ||
+        (typeof attachment?.name === 'string' && /\.pdf$/i.test(attachment.name.trim()))
+    )
+  );
+}
+
+const PDF_NOT_SUPPORTED =
+  'PDF attachments cannot be read by the configured chat provider. Remove the PDF and attach its text as TXT or Markdown, or start a new chat without it.';
+
 function buildOpenAiContent(msg: IncomingMessage): string | OpenAiContentPart[] {
+  if (usesPdfAttachment(msg)) {
+    throw Object.assign(new Error(PDF_NOT_SUPPORTED), { statusCode: 415 });
+  }
   const parts: OpenAiContentPart[] = [];
   let hasImage = false;
 
@@ -310,11 +340,6 @@ function buildOpenAiContent(msg: IncomingMessage): string | OpenAiContentPart[] 
             image_url: {
               url: `data:${mime};base64,${att.base64Data}`,
             },
-          });
-        } else if (mime === 'application/pdf') {
-          parts.push({
-            type: 'text',
-            text: `[Attached PDF: ${String(att.name || 'document.pdf').slice(0, 120)}]`,
           });
         }
       }
@@ -426,10 +451,11 @@ function extractJsonObject(rawText: string): Record<string, unknown> {
 
 async function callLunaJsonCompletion(
   systemPrompt: string,
-  userContent: string | OpenAiContentPart[]
+  userContent: string | OpenAiContentPart[],
+  options?: CreateAppOptions
 ): Promise<Record<string, unknown>> {
-  const apiKey = getLlmApiKey();
-  const baseUrl = getLlmBaseUrl();
+  const apiKey = options?.apiKey?.trim() || getLlmApiKey();
+  const baseUrl = options?.upstreamBaseUrl?.trim().replace(/\/+$/, '') || getLlmBaseUrl();
 
   const messages: OpenAiMessage[] = [
     { role: 'system', content: `${systemPrompt}\n\nRespond with a single valid JSON object only. Do not include markdown fences or commentary outside the JSON object.` },
@@ -519,22 +545,29 @@ class ThinkTagSplitter {
   }
 }
 
-export function createApp() {
+export function createApp(options?: CreateAppOptions) {
   const app = express();
   app.use(express.json({ limit: '16mb' }));
+
+  const resolveBaseUrl = () =>
+    options?.upstreamBaseUrl?.trim().replace(/\/+$/, '') || getLlmBaseUrl();
+  const resolveApiKey = () =>
+    options?.apiKey?.trim() || getLlmApiKey();
 
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
       model: LOCKED_MODEL,
-      configured: Boolean((process.env.LLM_API_KEY || process.env.OPENAI_API_KEY || '').trim()),
+      configured: Boolean(
+        options?.apiKey?.trim() || (process.env.LLM_API_KEY || process.env.OPENAI_API_KEY || '').trim()
+      ),
     });
   });
 
   app.get('/api/models', async (_req, res) => {
     try {
-      const apiKey = getLlmApiKey();
-      const baseUrl = getLlmBaseUrl();
+      const apiKey = resolveApiKey();
+      const baseUrl = resolveBaseUrl();
       cachedModelInfo = null;
       const info = await fetchUpstreamModels(baseUrl, apiKey);
       res.json(info);
@@ -554,6 +587,10 @@ export function createApp() {
     }
 
     const recentMessages = (messages as IncomingMessage[]).slice(-24);
+    if (recentMessages.some(usesPdfAttachment)) {
+      res.status(415).json({ error: PDF_NOT_SUPPORTED });
+      return;
+    }
     const openAiMessages: OpenAiMessage[] = [
       {
         role: 'system',
@@ -581,14 +618,14 @@ export function createApp() {
 
     let apiKey: string;
     try {
-      apiKey = getLlmApiKey();
+      apiKey = resolveApiKey();
     } catch (err) {
       const formatted = formatApiError(err);
       res.status(formatted.status).json({ error: formatted.message });
       return;
     }
 
-    const baseUrl = getLlmBaseUrl();
+    const baseUrl = resolveBaseUrl();
     const upstreamController = new AbortController();
     // Use res.on('close') (not req.on('close')): in Node.js 18+, req emits 'close'
     // as soon as express.json() finishes reading the POST body, which would immediately
@@ -675,7 +712,9 @@ export function createApp() {
       // Handle non-SSE JSON fallback if the proxy returns a single JSON completion
       if (contentType.includes('application/json')) {
         const payload = (await upstream.json()) as {
+          error?: { message?: string } | string;
           choices?: Array<{
+            finish_reason?: string | null;
             message?: {
               content?: string;
               reasoning_content?: string;
@@ -684,7 +723,15 @@ export function createApp() {
           }>;
           citations?: string[];
         };
-        const msg = payload.choices?.[0]?.message;
+        if (payload?.error) {
+          throw new Error(
+            typeof payload.error === 'string'
+              ? payload.error
+              : payload.error.message || 'Upstream completion error.'
+          );
+        }
+        const choice = payload?.choices?.[0];
+        const msg = choice?.message;
         const reasoning = msg?.reasoning_content || msg?.reasoning;
         if (reasoning && !res.writableEnded) {
           res.write(`data: ${JSON.stringify({ thoughtDelta: reasoning })}\n\n`);
@@ -703,7 +750,7 @@ export function createApp() {
             res.write(`data: ${JSON.stringify({ delta: fullAnswer })}\n\n`);
           }
         }
-        if (Array.isArray(payload.citations)) {
+        if (Array.isArray(payload?.citations)) {
           let added = false;
           for (const url of payload.citations) {
             if (addSafeReference(url)) added = true;
@@ -713,7 +760,7 @@ export function createApp() {
           }
         }
         if (!res.writableEnded) {
-          res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
+          res.write(`data: ${JSON.stringify(chatTerminalFrame(msg ? choice?.finish_reason : undefined))}\n\n`);
           res.end();
         }
         return;
@@ -726,18 +773,25 @@ export function createApp() {
       const reader = upstream.body.getReader();
       const decoder = new TextDecoder();
       let sseBuffer = '';
+      let sawDoneMarker = false;
+      let finishReason: string | undefined;
 
       const processSseLine = (rawLine: string) => {
         const line = rawLine.trim();
         if (!line.startsWith('data:')) return;
         const dataStr = line.slice(5).trim();
-        if (!dataStr || dataStr === '[DONE]') return;
+        if (dataStr === '[DONE]') {
+          sawDoneMarker = true;
+          return;
+        }
+        if (!dataStr) return;
 
         try {
           const parsed = JSON.parse(dataStr) as {
             error?: { message?: string } | string;
             choices?: Array<{
               text?: string;
+              finish_reason?: string | null;
               message?: {
                 content?: string | null;
                 reasoning_content?: string | null;
@@ -765,6 +819,7 @@ export function createApp() {
           }
 
           const choice = parsed.choices?.[0];
+          if (typeof choice?.finish_reason === 'string') finishReason = choice.finish_reason;
           const delta = choice?.delta;
           const reasoningChunk =
             delta?.reasoning_content ||
@@ -861,7 +916,8 @@ export function createApp() {
       emitThinkingDoneIfNeeded();
 
       if (!res.writableEnded) {
-        res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
+        const terminal = chatTerminalFrame(finishReason, sawDoneMarker);
+        res.write(`data: ${JSON.stringify(terminal)}\n\n`);
         res.end();
       }
     } catch (err) {
@@ -903,7 +959,8 @@ export function createApp() {
 - "category": string (Brief, Memo, Report, Guide, or Proposal)
 - "summary": string (one concise sentence summarizing the document or what changed)
 - "content": string (full document body in clean Markdown with ## section headings, without repeating the main title as H1)`,
-        userContent
+        userContent,
+        options
       );
 
       res.json({
@@ -961,7 +1018,8 @@ export function createApp() {
   - "quoteAuthor"?: string
   - "speakerNotes"?: string
 Start with "title", mix layouts, and end with "closing".`,
-        userContent
+        userContent,
+        options
       );
 
       const validThemes = new Set(['editorial', 'executive', 'minimal', 'warm']);
@@ -1046,7 +1104,8 @@ Return a JSON object with exact keys:
 - "summary": string (one concise sentence for the chat feed)
 - "palette": string[] (4 to 5 hex colors used in the SVG)
 - "svgMarkup": string (complete self-contained <svg ...>...</svg> markup)`,
-        contentPrompt
+        contentPrompt,
+        options
       );
 
       const safeSvg = sanitizeSvgMarkup(String(parsed.svgMarkup || ''), ratio);
@@ -1100,7 +1159,8 @@ Return a JSON object with exact keys:
 - "subtitle": string (brief 1-line description of what this HTML page does)
 - "summary": string (one concise sentence for the chat thread)
 - "html": string (complete self-contained <!doctype html> document with inline CSS and optional JS)`,
-        userContent
+        userContent,
+        options
       );
 
       res.json({

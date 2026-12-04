@@ -30,6 +30,7 @@ import type {
   WorkspaceView,
 } from './types/chat';
 import {
+  excludeSkippedPdfs,
   formatArtifactCommentsForChat,
   generateThreadTitle,
   getNextSidebarMode,
@@ -485,6 +486,15 @@ export default function App() {
     []
   );
 
+  const [skippedPdfMessages, setSkippedPdfMessages] = useState<ReadonlySet<string>>(
+    () => new Set()
+  );
+
+  const handleSkipSavedPdfs = (messageId: string) => {
+    if (isBusy) return;
+    setSkippedPdfMessages((previous) => new Set([...previous, messageId]));
+  };
+
   const runAssistantTurn = useCallback(
     async ({
       sessionThreadId,
@@ -503,6 +513,13 @@ export default function App() {
       mode: ToolMode;
       assistantMsgId: string;
     }) => {
+      const requestHistory = excludeSkippedPdfs(history, skippedPdfMessages);
+      const lastUser = [...requestHistory].reverse().find((message) => message.role === 'user');
+      const requestAttachments =
+        lastUser && skippedPdfMessages.has(lastUser.id)
+          ? lastUser.attachments ?? []
+          : promptAttachments;
+
       const controller = new AbortController();
       abortRef.current = controller;
       setIsBusy(true);
@@ -511,7 +528,7 @@ export default function App() {
         if (mode === 'doc') {
           const { summary, artifact } = await generateDocumentTool({
             prompt: promptText,
-            attachments: promptAttachments,
+            attachments: requestAttachments,
             signal: controller.signal,
           });
           updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
@@ -524,7 +541,7 @@ export default function App() {
           const { summary, artifact } = await generateSlidesTool({
             prompt: promptText,
             slideCount,
-            attachments: promptAttachments,
+            attachments: requestAttachments,
             signal: controller.signal,
           });
           updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
@@ -548,7 +565,7 @@ export default function App() {
         } else if (mode === 'html') {
           const { summary, artifact } = await generateHtmlTool({
             prompt: promptText,
-            attachments: promptAttachments,
+            attachments: requestAttachments,
             signal: controller.signal,
           });
           updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
@@ -560,7 +577,7 @@ export default function App() {
         } else {
           let receivedThought = false;
           const fullText = await streamChatCompletion({
-            messages: history,
+            messages: requestHistory,
             reasoningMode: settings.reasoningMode,
             responseTone: settings.responseTone,
             customInstructions: settings.customInstructions,
@@ -636,6 +653,7 @@ export default function App() {
       settings.customInstructions,
       settings.reasoningMode,
       settings.responseTone,
+      skippedPdfMessages,
       slideCount,
       updateMessagesForSession,
       visualAspectRatio,
@@ -1436,6 +1454,8 @@ export default function App() {
                       onOpenArtifact={(art) => setActiveArtifactId(art.id)}
                       onRegenerate={handleRegenerate}
                       onEditUserMessage={handleEditUserMessage}
+                      skippedPdfMessages={skippedPdfMessages}
+                      onSkipSavedPdfs={handleSkipSavedPdfs}
                       onNotify={notify}
                     />
                     <div ref={messagesEndRef} />

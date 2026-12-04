@@ -19,7 +19,6 @@ export const ALLOWED_IMAGE_MIME_TYPES = new Set([
 ]);
 
 export const ALLOWED_DOC_MIME_TYPES = new Set([
-  'application/pdf',
   'text/plain',
   'text/markdown',
   'text/csv',
@@ -28,6 +27,28 @@ export const ALLOWED_DOC_MIME_TYPES = new Set([
 
 export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024; // 10 MB
 export const MAX_ATTACHMENTS_PER_MESSAGE = 4;
+
+export function isPdfAttachment(name: string, mimeType: string): boolean {
+  return (
+    mimeType.trim().toLowerCase().split(';', 1)[0].trim() === 'application/pdf' ||
+    /\.pdf$/i.test(name.trim())
+  );
+}
+
+// Creates a request-only copy. The original saved messages and attachment bytes stay unchanged.
+export function excludeSkippedPdfs(
+  messages: ChatMessage[],
+  skippedMessageIds: ReadonlySet<string>
+): ChatMessage[] {
+  return messages.map((message) =>
+    message.attachments && skippedMessageIds.has(message.id)
+      ? {
+          ...message,
+          attachments: message.attachments.filter((file) => !isPdfAttachment(file.name, file.mimeType)),
+        }
+      : message
+  );
+}
 
 export interface AttachmentValidationResult {
   valid: boolean;
@@ -57,6 +78,13 @@ export function validateFileForAttachment(
     };
   }
 
+  if (isPdfAttachment(file.name, file.type)) {
+    return {
+      valid: false,
+      error: 'PDF attachments are not supported. Attach the text as TXT or Markdown instead.',
+    };
+  }
+
   const normalizedType = normalizeMimeType(file.type, file.name);
   if (ALLOWED_IMAGE_MIME_TYPES.has(normalizedType)) {
     return { valid: true, kind: 'image' };
@@ -68,7 +96,7 @@ export function validateFileForAttachment(
 
   return {
     valid: false,
-    error: `Unsupported file type for "${file.name}". Use PNG, JPG, WebP, PDF, TXT, MD, CSV, or JSON.`,
+    error: `Unsupported file type for "${file.name}". Use PNG, JPG, WebP, GIF, TXT, MD, CSV, or JSON.`,
   };
 }
 

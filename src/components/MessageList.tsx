@@ -16,7 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import type { ChatMessage, StudioArtifact } from '../types/chat';
-import { computeDocumentStats, formatFileSize } from '../utils/chatLogic';
+import { computeDocumentStats, formatFileSize, isPdfAttachment } from '../utils/chatLogic';
 import { sanitizeSvgMarkup, svgToDataUrl } from '../utils/svgSanitizer';
 import { AssistantMetaBlocks } from './AssistantMetaBlocks';
 import { MarkdownRenderer } from './MarkdownRenderer';
@@ -30,6 +30,8 @@ interface MessageListProps {
   onOpenArtifact: (artifact: StudioArtifact) => void;
   onRegenerate: (assistantMessageId: string) => void;
   onEditUserMessage: (messageId: string, nextContent: string) => void;
+  skippedPdfMessages: ReadonlySet<string>;
+  onSkipSavedPdfs: (messageId: string) => void;
   onNotify?: (message: string) => void;
 }
 
@@ -41,6 +43,8 @@ export function MessageList({
   onOpenArtifact,
   onRegenerate,
   onEditUserMessage,
+  skippedPdfMessages,
+  onSkipSavedPdfs,
   onNotify,
 }: MessageListProps) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -130,6 +134,22 @@ export function MessageList({
                 </div>
               ) : (
                 <>
+                  {msg.attachments?.some((file) => isPdfAttachment(file.name, file.mimeType)) && (
+                    <div className="mb-2 max-w-[85%] text-right text-xs text-neutral-600 dark:text-neutral-300">
+                      {skippedPdfMessages.has(msg.id) ? (
+                        <p role="status">PDF skipped for this session. The saved attachment is unchanged.</p>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={isStreaming}
+                          onClick={() => onSkipSavedPdfs(msg.id)}
+                          className="underline underline-offset-2 disabled:opacity-50"
+                        >
+                          Skip PDF attachments for this session
+                        </button>
+                      )}
+                    </div>
+                  )}
                   {/* Attached files */}
                   {msg.attachments && msg.attachments.length > 0 && (
                     <div className="mb-2 flex max-w-[85%] flex-wrap justify-end gap-2">
@@ -221,24 +241,31 @@ export function MessageList({
             <div className="min-w-0 flex-1">
               <div className="w-full min-w-0 text-neutral-900 dark:text-[#ECECEC]">
                 {msg.error ? (
-                  <div
-                    role="alert"
-                    className="flex items-start gap-3 rounded-2xl border border-red-200 bg-red-50/80 px-4 py-3 text-sm text-red-800 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-300"
-                  >
-                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                    <div className="min-w-0 flex-1">
-                      <p className="font-medium">Could not complete response</p>
-                      <p className="mt-0.5 text-xs opacity-90">{msg.error}</p>
-                      <button
-                        type="button"
-                        onClick={() => onRegenerate(msg.id)}
-                        className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-red-300 bg-white px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50 dark:border-red-800 dark:bg-red-950/60 dark:text-red-200 dark:hover:bg-red-900/50"
-                      >
-                        <RotateCcw className="h-3 w-3" />
-                        <span>Try again</span>
-                      </button>
+                  <>
+                    {msg.content && <MarkdownRenderer content={msg.content} />}
+                    <div
+                      role="alert"
+                      className="mt-2 flex items-start gap-3 rounded-2xl border border-red-200 bg-red-50/80 px-4 py-3 text-sm text-red-800 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-300"
+                    >
+                      <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                      <div className="min-w-0 flex-1">
+                        <p className="font-medium">
+                          {msg.content
+                            ? 'Response interrupted (partial answer above)'
+                            : 'Could not complete response'}
+                        </p>
+                        <p className="mt-0.5 text-xs opacity-90">{msg.error}</p>
+                        <button
+                          type="button"
+                          onClick={() => onRegenerate(msg.id)}
+                          className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-red-300 bg-white px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50 dark:border-red-800 dark:bg-red-950/60 dark:text-red-200 dark:hover:bg-red-900/50"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          <span>Try again</span>
+                        </button>
+                      </div>
                     </div>
-                  </div>
+                  </>
                 ) : (
                   <>
                     {/* Expandable Thinking + Perplexity-style Search & Sources */}
