@@ -648,25 +648,53 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function findClaimSpanInBlock(blockText: string, claimText: string): { start: number; end: number } | null {
-  const trimmed = claimText.trim();
-  if (!trimmed || !blockText) return null;
+function findClaimSpansInBlock(blockText: string, claimText: string): Array<{ start: number; end: number }> {
+  const words = claimText.trim().split(/\s+/u).filter(Boolean);
+  if (!blockText || words.length === 0) return [];
 
-  const exactIdx = blockText.indexOf(trimmed);
-  if (exactIdx !== -1) {
-    return { start: exactIdx, end: exactIdx + trimmed.length };
-  }
-
-  const words = trimmed.split(/\s+/).filter(Boolean);
-  if (words.length === 0) return null;
+  // Count both exact and whitespace-equivalent occurrences, including overlaps.
   const pattern = words.map(escapeRegExp).join('\\s+');
-  const regex = new RegExp(pattern, 'u');
-  const match = regex.exec(blockText);
-  if (match && typeof match.index === 'number') {
-    return { start: match.index, end: match.index + match[0].length };
+  const matches = blockText.matchAll(new RegExp('(?=(' + pattern + '))', 'gu'));
+  const spans: Array<{ start: number; end: number }> = [];
+  for (const match of matches) {
+    const start = match.index;
+    const end = start + match[1].length;
+    const wordChar = /[\p{L}\p{N}\p{M}_]/u;
+    const characters = Array.from(match[1]);
+    const before = Array.from(blockText.slice(Math.max(0, start - 2), start)).at(-1) ?? '';
+    const after = Array.from(blockText.slice(end, end + 2))[0] ?? '';
+    if ((wordChar.test(before) && wordChar.test(characters[0])) ||
+        (wordChar.test(after) && wordChar.test(characters.at(-1) ?? ''))) continue;
+    spans.push({ start, end });
+    if (spans.length === 2) break;
   }
+  return spans;
+}
 
-  return null;
+/** Map only supports that identify exactly one visible location in the complete answer. */
+export function collectUnambiguousClaimSupports<Block>(
+  blocks: Array<{ block: Block; text: string }>,
+  supports: CitationSupport[]
+): Map<Block, CitationSupport[]> {
+  const result = new Map<Block, CitationSupport[]>();
+  for (const support of supports) {
+    let target: { block: Block; text: string } | undefined;
+    let ambiguous = false;
+    for (const entry of blocks) {
+      const spans = findClaimSpansInBlock(entry.text, support.text);
+      if (spans.length === 0) continue;
+      if (target || spans.length > 1) {
+        ambiguous = true;
+        break;
+      }
+      target = entry;
+    }
+    if (!target || ambiguous) continue;
+    const allowed = result.get(target.block) ?? [];
+    allowed.push(support);
+    result.set(target.block, allowed);
+  }
+  return result;
 }
 
 /**
@@ -686,8 +714,9 @@ export function resolveClaimCitationInsertions(
   const byOffset = new Map<number, SearchReference[]>();
 
   for (const support of citationSupports) {
-    const span = findClaimSpanInBlock(blockText, support.text);
-    if (!span) continue;
+    const spans = findClaimSpansInBlock(blockText, support.text);
+    if (spans.length !== 1) continue;
+    const [span] = spans;
 
     const resolvedRefs = resolveReferencesForSupport(support, references);
     if (resolvedRefs.length === 0) continue;
