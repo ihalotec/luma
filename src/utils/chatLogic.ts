@@ -67,10 +67,10 @@ export function validateFileForAttachment(
     };
   }
 
-  const normalizedType = normalizeMimeType(file.type, file.name);
-  if (isPdfAttachment(file.name, normalizedType)) {
+  if (isPdfAttachment(file.name, file.type)) {
     return { valid: false, error: 'PDF attachments are not supported. Attach the text as TXT or Markdown instead.' };
   }
+  const normalizedType = normalizeMimeType(file.type, file.name);
   if (ALLOWED_IMAGE_MIME_TYPES.has(normalizedType)) {
     return { valid: true, kind: 'image' };
   }

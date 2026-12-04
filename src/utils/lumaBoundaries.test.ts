@@ -8,6 +8,7 @@ import { excludeSkippedPdfs, validateFileForAttachment } from './chatLogic';
 
 test('attachment validation rejects PDF and accepts plain text', () => {
   assert.match(validateFileForAttachment({ name: 'fixture.PDF', type: '', size: 120 }, 0).error ?? '', /PDF/);
+  assert.match(validateFileForAttachment({ name: 'fixture.txt', type: 'application/pdf', size: 120 }, 0).error ?? '', /PDF/);
   assert.equal(validateFileForAttachment({ name: 'fixture.txt', type: 'text/plain', size: 120 }, 0).valid, true);
 });
 
