@@ -77,6 +77,36 @@ export async function handleModels(options?: CreateAppOptions): Promise<JsonResu
   }
 }
 
+type GroundedSegment = { text?: string; partIndex?: number; startIndex?: number; endIndex?: number };
+
+function verifyPublicClaim(segment: GroundedSegment | undefined, answer: string, byPart: Map<number, string>,
+  thoughtParts: Set<number>): string | undefined {
+  if (!segment) return undefined;
+  const { partIndex, startIndex, endIndex } = segment;
+  if (partIndex !== undefined &&
+      (!Number.isInteger(partIndex) || partIndex < 0 || thoughtParts.has(partIndex))) return undefined;
+  // An explicit part only identifies that observed public answer part, never the whole answer.
+  const publicText = partIndex === undefined ? answer : byPart.get(partIndex);
+  if (!publicText) return undefined;
+  const suppliedText = typeof segment.text === 'string' ? segment.text.trim() : '';
+  if (startIndex !== undefined || endIndex !== undefined) {
+    const start = startIndex ?? 0;
+    if (endIndex === undefined || !Number.isInteger(start) || !Number.isInteger(endIndex) ||
+        start < 0 || endIndex <= start) return undefined;
+    const bytes = Buffer.from(publicText, 'utf8');
+    if (endIndex > bytes.length) return undefined;
+    try {
+      const claim = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(start, endIndex)).trim();
+      return claim && (!suppliedText || claim === suppliedText) ? claim : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  if (!suppliedText) return undefined;
+  const offset = publicText.indexOf(suppliedText);
+  return offset < 0 ? undefined : publicText.slice(offset, offset + suppliedText.length);
+}
+
 export type PreparedChatStream =
   | { ok: false; status: number; error: string }
   | { ok: true; runStream: (emitter: ChatStreamEmitter) => Promise<void> };
@@ -254,6 +284,8 @@ export function prepareChatStream(
         const seenQueries = new Set<string>();
         const supportsByKey = new Map<string, CitationSupportPayload>();
         const answerTextByPartIndex = new Map<number, string>();
+        const thoughtPartIndices = new Set<number>();
+        const pendingSupports: Array<{ segment: GroundedSegment | undefined; refs: ReferenceItem[] }> = [];
         let accumulatedAnswerText = '';
         let supportCounter = 0;
         let prepareFinished = false;
@@ -389,6 +421,7 @@ export function prepareChatStream(
             if (Array.isArray(parts) && parts.length > 0) {
               for (let partIndex = 0; partIndex < parts.length; partIndex += 1) {
                 const part = parts[partIndex];
+                if (part?.thought) thoughtPartIndices.add(partIndex);
                 if (!part?.text) continue;
                 if (part.thought) {
                   // Only emit safe status activity; never forward raw reasoning prose to client
@@ -485,8 +518,8 @@ export function prepareChatStream(
               }
 
               if (Array.isArray(grounding.groundingSupports) && grounding.groundingSupports.length > 0) {
-                let supportsUpdated = false;
                 for (const gs of grounding.groundingSupports) {
+                  if (pendingSupports.length >= 256) break;
                   if (!Array.isArray(gs?.groundingChunkIndices) || gs.groundingChunkIndices.length === 0) {
                     continue;
                   }
@@ -502,61 +535,7 @@ export function prepareChatStream(
                   }
                   if (mappedRefs.length === 0) continue;
 
-                  const seg = gs.segment;
-                  let claimText = typeof seg?.text === 'string' ? seg.text.trim() : '';
-                  if (
-                    !claimText &&
-                    typeof seg?.startIndex === 'number' &&
-                    typeof seg?.endIndex === 'number' &&
-                    seg.endIndex > seg.startIndex
-                  ) {
-                    const partSource =
-                      (typeof seg.partIndex === 'number'
-                        ? answerTextByPartIndex.get(seg.partIndex)
-                        : undefined) ?? accumulatedAnswerText;
-                    if (partSource) {
-                      claimText = Buffer.from(partSource, 'utf8')
-                        .subarray(Math.max(0, seg.startIndex), Math.max(0, seg.endIndex))
-                        .toString('utf8')
-                        .trim();
-                    }
-                  }
-                  if (!claimText) continue;
-
-                  const key = `${seg?.startIndex ?? ''}:${seg?.endIndex ?? ''}:${claimText}`;
-                  const existingSupport = supportsByKey.get(key);
-                  const nextSourceIds = existingSupport
-                    ? Array.from(new Set([...existingSupport.sourceIds, ...mappedRefs.map((r) => r.id)]))
-                    : mappedRefs.map((r) => r.id);
-                  const nextSourceUrls = existingSupport
-                    ? Array.from(new Set([...(existingSupport.sourceUrls ?? []), ...mappedRefs.map((r) => r.url)]))
-                    : mappedRefs.map((r) => r.url);
-
-                  if (!existingSupport) {
-                    supportCounter += 1;
-                    supportsByKey.set(key, {
-                      id: `sup-${supportCounter}`,
-                      text: claimText,
-                      sourceIds: nextSourceIds,
-                      sourceUrls: nextSourceUrls,
-                      startIndex: typeof seg?.startIndex === 'number' ? seg.startIndex : undefined,
-                      endIndex: typeof seg?.endIndex === 'number' ? seg.endIndex : undefined,
-                    });
-                    supportsUpdated = true;
-                  } else if (
-                    nextSourceIds.length !== existingSupport.sourceIds.length ||
-                    nextSourceIds.some((id, i) => id !== existingSupport.sourceIds[i])
-                  ) {
-                    supportsByKey.set(key, {
-                      ...existingSupport,
-                      sourceIds: nextSourceIds,
-                      sourceUrls: nextSourceUrls,
-                    });
-                    supportsUpdated = true;
-                  }
-                }
-                if (supportsUpdated && !emitter.isClosed()) {
-                  emitter.send({ citationSupports: Array.from(supportsByKey.values()) });
+                  pendingSupports.push({ segment: gs.segment, refs: mappedRefs });
                 }
               }
             }
@@ -593,6 +572,23 @@ export function prepareChatStream(
                 queries: seenQueries.size > 0 ? Array.from(seenQueries) : undefined,
                 status: 'done',
               });
+            }
+            // Grounding metadata may arrive before the answer. Only emit at successful
+            // completion and only emit text sliced from the final public answer.
+            for (const { segment, refs } of pendingSupports) {
+              const claimText = verifyPublicClaim(segment, accumulatedAnswerText, answerTextByPartIndex, thoughtPartIndices);
+              if (!claimText) continue;
+              const key = JSON.stringify([segment?.partIndex, segment?.startIndex, segment?.endIndex, claimText]);
+              const existing = supportsByKey.get(key);
+              supportsByKey.set(key, {
+                id: existing?.id ?? `sup-${++supportCounter}`,
+                text: claimText,
+                sourceIds: Array.from(new Set([...(existing?.sourceIds ?? []), ...refs.map((r) => r.id)])),
+                sourceUrls: Array.from(new Set([...(existing?.sourceUrls ?? []), ...refs.map((r) => r.url)])),
+              });
+            }
+            if (supportsByKey.size > 0) {
+              emitter.send({ citationSupports: Array.from(supportsByKey.values()) });
             }
             emitter.send({ done: true });
             emitter.end();
