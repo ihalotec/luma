@@ -77,6 +77,104 @@ export async function handleModels(options?: CreateAppOptions): Promise<JsonResu
   }
 }
 
+type GroundedSegment = {
+  text?: string;
+  partIndex?: number;
+  startIndex?: number;
+  endIndex?: number;
+};
+
+interface PendingGeminiSupport {
+  eventIndex: number;
+  segment: GroundedSegment | undefined;
+  refs: ReferenceItem[];
+}
+
+function verifyPublicClaim(
+  pending: PendingGeminiSupport,
+  answer: string,
+  publicPartsByEvent: Map<number, Map<number, string>>,
+  thoughtPartsByEvent: Map<number, Set<number>>,
+  publicPartEventsByIndex: Map<number, Array<{ eventIndex: number; text: string }>>,
+  thoughtPartIndices: Set<number>
+): string | undefined {
+  const { eventIndex, segment } = pending;
+  if (!segment) return undefined;
+
+  const { partIndex, startIndex, endIndex } = segment;
+  const suppliedText = typeof segment.text === 'string' ? segment.text.trim() : '';
+  const hasOffsets = startIndex !== undefined || endIndex !== undefined;
+
+  if (partIndex !== undefined && (!Number.isInteger(partIndex) || partIndex < 0)) {
+    return undefined;
+  }
+
+  const eventPublicParts = publicPartsByEvent.get(eventIndex);
+  const eventThoughtParts = thoughtPartsByEvent.get(eventIndex);
+
+  if (hasOffsets) {
+    const start = startIndex ?? 0;
+    if (
+      endIndex === undefined ||
+      !Number.isInteger(start) ||
+      !Number.isInteger(endIndex) ||
+      start < 0 ||
+      endIndex <= start
+    ) {
+      return undefined;
+    }
+
+    // Gemini protobuf omits partIndex=0 by default; offsets always bind to an event-local part
+    // (or a uniquely addressed single-event part when metadata arrives in a separate event).
+    const targetPartIndex = partIndex ?? 0;
+    if (eventThoughtParts?.has(targetPartIndex)) {
+      return undefined;
+    }
+
+    let publicText = eventPublicParts?.get(targetPartIndex);
+    if (publicText === undefined) {
+      if (thoughtPartIndices.has(targetPartIndex)) {
+        return undefined;
+      }
+      const partEvents = publicPartEventsByIndex.get(targetPartIndex);
+      if (!partEvents || partEvents.length !== 1) {
+        return undefined;
+      }
+      publicText = partEvents[0].text;
+    }
+
+    const bytes = Buffer.from(publicText, 'utf8');
+    if (endIndex > bytes.length) return undefined;
+    try {
+      const claim = new TextDecoder('utf-8', { fatal: true })
+        .decode(bytes.subarray(start, endIndex))
+        .trim();
+      return claim && (!suppliedText || claim === suppliedText) ? claim : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  if (!suppliedText) return undefined;
+
+  if (partIndex !== undefined) {
+    if (eventThoughtParts?.has(partIndex)) return undefined;
+    let publicText = eventPublicParts?.get(partIndex);
+    if (publicText === undefined) {
+      if (thoughtPartIndices.has(partIndex)) return undefined;
+      const partEvents = publicPartEventsByIndex.get(partIndex);
+      if (!partEvents || partEvents.length !== 1) return undefined;
+      publicText = partEvents[0].text;
+    }
+    const offset = publicText.indexOf(suppliedText);
+    return offset < 0 ? undefined : publicText.slice(offset, offset + suppliedText.length);
+  }
+
+  if (!answer) return undefined;
+  const offset = answer.indexOf(suppliedText);
+  return offset < 0 ? undefined : answer.slice(offset, offset + suppliedText.length);
+}
+
 export type PreparedChatStream =
   | { ok: false; status: number; error: string }
   | { ok: true; runStream: (emitter: ChatStreamEmitter) => Promise<void> };
@@ -253,7 +351,12 @@ export function prepareChatStream(
         const thinkingLevel = resolveGeminiThinkingLevel(reasoningMode);
         const seenQueries = new Set<string>();
         const supportsByKey = new Map<string, CitationSupportPayload>();
-        const answerTextByPartIndex = new Map<number, string>();
+        const publicPartsByEvent = new Map<number, Map<number, string>>();
+        const thoughtPartsByEvent = new Map<number, Set<number>>();
+        const publicPartEventsByIndex = new Map<number, Array<{ eventIndex: number; text: string }>>();
+        const thoughtPartIndices = new Set<number>();
+        const pendingSupports: PendingGeminiSupport[] = [];
+        let streamEventIndex = 0;
         let accumulatedAnswerText = '';
         let supportCounter = 0;
         let prepareFinished = false;
@@ -384,11 +487,22 @@ export function prepareChatStream(
             const normalizedReason = normalizeGeminiFinishReason(candidate?.finishReason);
             if (normalizedReason) finishReason = normalizedReason;
 
-            // Process answer/thought parts first so UTF-8 segment offsets match accumulated text
+            const currentEventIndex = streamEventIndex;
+            streamEventIndex += 1;
+            const eventPublicParts = new Map<number, string>();
+            const eventThoughtParts = new Set<number>();
+            publicPartsByEvent.set(currentEventIndex, eventPublicParts);
+            thoughtPartsByEvent.set(currentEventIndex, eventThoughtParts);
+
+            // Process answer/thought parts first so UTF-8 segment offsets match this event's public parts
             const parts = candidate?.content?.parts;
             if (Array.isArray(parts) && parts.length > 0) {
               for (let partIndex = 0; partIndex < parts.length; partIndex += 1) {
                 const part = parts[partIndex];
+                if (part?.thought) {
+                  eventThoughtParts.add(partIndex);
+                  thoughtPartIndices.add(partIndex);
+                }
                 if (!part?.text) continue;
                 if (part.thought) {
                   // Only emit safe status activity; never forward raw reasoning prose to client
@@ -406,10 +520,10 @@ export function prepareChatStream(
                   emitGeminiThinkingDone();
                   markGeminiWritingStarted();
                   accumulatedAnswerText += part.text;
-                  answerTextByPartIndex.set(
-                    partIndex,
-                    (answerTextByPartIndex.get(partIndex) ?? '') + part.text
-                  );
+                  eventPublicParts.set(partIndex, part.text);
+                  const list = publicPartEventsByIndex.get(partIndex) ?? [];
+                  list.push({ eventIndex: currentEventIndex, text: part.text });
+                  publicPartEventsByIndex.set(partIndex, list);
                   if (!emitter.isClosed()) {
                     emitter.send({ delta: part.text });
                   }
@@ -419,7 +533,10 @@ export function prepareChatStream(
               emitGeminiThinkingDone();
               markGeminiWritingStarted();
               accumulatedAnswerText += chunk.text;
-              answerTextByPartIndex.set(0, (answerTextByPartIndex.get(0) ?? '') + chunk.text);
+              eventPublicParts.set(0, chunk.text);
+              const list = publicPartEventsByIndex.get(0) ?? [];
+              list.push({ eventIndex: currentEventIndex, text: chunk.text });
+              publicPartEventsByIndex.set(0, list);
               if (!emitter.isClosed()) {
                 emitter.send({ delta: chunk.text });
               }
@@ -485,8 +602,8 @@ export function prepareChatStream(
               }
 
               if (Array.isArray(grounding.groundingSupports) && grounding.groundingSupports.length > 0) {
-                let supportsUpdated = false;
                 for (const gs of grounding.groundingSupports) {
+                  if (pendingSupports.length >= 256) break;
                   if (!Array.isArray(gs?.groundingChunkIndices) || gs.groundingChunkIndices.length === 0) {
                     continue;
                   }
@@ -502,61 +619,11 @@ export function prepareChatStream(
                   }
                   if (mappedRefs.length === 0) continue;
 
-                  const seg = gs.segment;
-                  let claimText = typeof seg?.text === 'string' ? seg.text.trim() : '';
-                  if (
-                    !claimText &&
-                    typeof seg?.startIndex === 'number' &&
-                    typeof seg?.endIndex === 'number' &&
-                    seg.endIndex > seg.startIndex
-                  ) {
-                    const partSource =
-                      (typeof seg.partIndex === 'number'
-                        ? answerTextByPartIndex.get(seg.partIndex)
-                        : undefined) ?? accumulatedAnswerText;
-                    if (partSource) {
-                      claimText = Buffer.from(partSource, 'utf8')
-                        .subarray(Math.max(0, seg.startIndex), Math.max(0, seg.endIndex))
-                        .toString('utf8')
-                        .trim();
-                    }
-                  }
-                  if (!claimText) continue;
-
-                  const key = `${seg?.startIndex ?? ''}:${seg?.endIndex ?? ''}:${claimText}`;
-                  const existingSupport = supportsByKey.get(key);
-                  const nextSourceIds = existingSupport
-                    ? Array.from(new Set([...existingSupport.sourceIds, ...mappedRefs.map((r) => r.id)]))
-                    : mappedRefs.map((r) => r.id);
-                  const nextSourceUrls = existingSupport
-                    ? Array.from(new Set([...(existingSupport.sourceUrls ?? []), ...mappedRefs.map((r) => r.url)]))
-                    : mappedRefs.map((r) => r.url);
-
-                  if (!existingSupport) {
-                    supportCounter += 1;
-                    supportsByKey.set(key, {
-                      id: `sup-${supportCounter}`,
-                      text: claimText,
-                      sourceIds: nextSourceIds,
-                      sourceUrls: nextSourceUrls,
-                      startIndex: typeof seg?.startIndex === 'number' ? seg.startIndex : undefined,
-                      endIndex: typeof seg?.endIndex === 'number' ? seg.endIndex : undefined,
-                    });
-                    supportsUpdated = true;
-                  } else if (
-                    nextSourceIds.length !== existingSupport.sourceIds.length ||
-                    nextSourceIds.some((id, i) => id !== existingSupport.sourceIds[i])
-                  ) {
-                    supportsByKey.set(key, {
-                      ...existingSupport,
-                      sourceIds: nextSourceIds,
-                      sourceUrls: nextSourceUrls,
-                    });
-                    supportsUpdated = true;
-                  }
-                }
-                if (supportsUpdated && !emitter.isClosed()) {
-                  emitter.send({ citationSupports: Array.from(supportsByKey.values()) });
+                  pendingSupports.push({
+                    eventIndex: currentEventIndex,
+                    segment: gs.segment,
+                    refs: mappedRefs,
+                  });
                 }
               }
             }
@@ -593,6 +660,31 @@ export function prepareChatStream(
                 queries: seenQueries.size > 0 ? Array.from(seenQueries) : undefined,
                 status: 'done',
               });
+            }
+            // Validate grounding supports only on STOP completion against verified event-local/public spans.
+            // Unprovable spans fall back to the Sources list without creating inline citations.
+            for (const pending of pendingSupports) {
+              const claimText = verifyPublicClaim(
+                pending,
+                accumulatedAnswerText,
+                publicPartsByEvent,
+                thoughtPartsByEvent,
+                publicPartEventsByIndex,
+                thoughtPartIndices
+              );
+              if (!claimText) continue;
+              const { segment, refs } = pending;
+              const key = JSON.stringify([segment?.partIndex, segment?.startIndex, segment?.endIndex, claimText]);
+              const existing = supportsByKey.get(key);
+              supportsByKey.set(key, {
+                id: existing?.id ?? `sup-${++supportCounter}`,
+                text: claimText,
+                sourceIds: Array.from(new Set([...(existing?.sourceIds ?? []), ...refs.map((r) => r.id)])),
+                sourceUrls: Array.from(new Set([...(existing?.sourceUrls ?? []), ...refs.map((r) => r.url)])),
+              });
+            }
+            if (supportsByKey.size > 0) {
+              emitter.send({ citationSupports: Array.from(supportsByKey.values()) });
             }
             emitter.send({ done: true });
             emitter.end();

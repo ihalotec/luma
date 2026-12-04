@@ -112,6 +112,25 @@ function sanitizeLoadedThreads(rawThreads: unknown[]): ChatThread[] {
         ? thread.messages.map((rawMsg) => {
             const copy = { ...rawMsg } as ChatMessage & { thinking?: unknown };
             delete copy.thinking;
+            if (copy.role === 'assistant' && copy.streamStatus === 'streaming') {
+              copy.streamStatus = 'interrupted';
+              copy.error = 'Response was interrupted before completion. Please try again.';
+              copy.activitySteps = finalizeActivitySteps(
+                Array.isArray(copy.activitySteps) ? copy.activitySteps : [],
+                'interrupted'
+              );
+            }
+            // Never retain metadata text absent from the saved public answer or unfinalized turns.
+            copy.citationSupports =
+              copy.streamStatus === 'done' && Array.isArray(copy.citationSupports)
+                ? copy.citationSupports.filter(
+                    (support) =>
+                      typeof support?.text === 'string' &&
+                      support.text.trim().length > 0 &&
+                      typeof copy.content === 'string' &&
+                      copy.content.includes(support.text)
+                  )
+                : undefined;
             return copy as ChatMessage;
           })
         : [],

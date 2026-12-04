@@ -4,6 +4,7 @@ import remarkGfm from 'remark-gfm';
 import { Check, Code2, Copy, Maximize2, WrapText, X } from 'lucide-react';
 import type { CitationSupport, SearchReference } from '../types/chat';
 import {
+  collectUnambiguousClaimSupports,
   resolveClaimCitationInsertions,
   type ClaimCitationInsertion,
 } from '../utils/chatLogic';
@@ -30,6 +31,60 @@ function isSafeHref(href?: string): boolean {
     trimmed.startsWith('mailto:') ||
     trimmed.startsWith('#')
   );
+}
+
+type MarkdownTreeNode = {
+  type: string;
+  value?: string;
+  tagName?: string;
+  children?: MarkdownTreeNode[];
+};
+
+const CITATION_BLOCKS = new Set([
+  'p',
+  'li',
+  'td',
+  'th',
+  'blockquote',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+]);
+
+function collectMarkdownClaimRuns(
+  tree: MarkdownTreeNode
+): Array<{ block: MarkdownTreeNode; text: string }> {
+  const runs: Array<{ block: MarkdownTreeNode; text: string }> = [];
+  const visit = (
+    node: MarkdownTreeNode,
+    owner?: { textRuns: string[]; hasNested: boolean }
+  ): void => {
+    if (node.type === 'text') {
+      if (owner) owner.textRuns[owner.textRuns.length - 1] += node.value ?? '';
+      return;
+    }
+    if (node.type === 'element' && CITATION_BLOCKS.has(node.tagName ?? '')) {
+      if (owner) {
+        owner.hasNested = true;
+        owner.textRuns.push('');
+      }
+      const scope = { textRuns: [''], hasNested: false };
+      node.children?.forEach((child) => visit(child, scope));
+      for (const text of scope.textRuns) {
+        if (!text.trim()) continue;
+        // Count a wrapper's own prose for ambiguity without inserting a chip into a
+        // mixed parent/descendant React tree. Each run still counts as a location.
+        runs.push({ block: scope.hasNested ? { type: 'nonInsertableRun' } : node, text });
+      }
+      return;
+    }
+    node.children?.forEach((child) => visit(child, owner));
+  };
+  visit(tree);
+  return runs;
 }
 
 function flattenReactText(node: ReactNode): string {
@@ -129,9 +184,10 @@ function renderWithClaimCitations(
       return node.map((item, idx) => walk(item, `${keyPrefix}-${idx}`));
     }
 
-    if (isValidElement<{ children?: ReactNode }>(node)) {
+    if (isValidElement<{ children?: ReactNode; node?: MarkdownTreeNode }>(node)) {
       // Never inject buttons inside links or code blocks; if an insertion offset ends inside/at them, place after
-      if (node.type === 'a' || node.type === 'code' || node.type === 'pre') {
+      const tag = node.props.node?.tagName ?? node.type;
+      if (tag === 'a' || tag === 'code' || tag === 'pre') {
         const innerLen = node.props?.children !== undefined ? flattenReactText(node.props.children).length : 0;
         cursor += innerLen;
         const trailingChips = consumeDueAtOrBefore(cursor, keyPrefix);
@@ -278,40 +334,63 @@ export function MarkdownRenderer({
   citationSupports = [],
   onSelectCitation,
 }: MarkdownRendererProps) {
-  const withCitations = (children: ReactNode) =>
-    renderWithClaimCitations(children, citationSupports, references, onSelectCitation);
+  let supportsByBlock = new Map<MarkdownTreeNode, CitationSupport[]>();
+  const indexClaims = () => (tree: MarkdownTreeNode) => {
+    if (citationSupports.length && references.length && onSelectCitation) {
+      supportsByBlock = collectUnambiguousClaimSupports(
+        collectMarkdownClaimRuns(tree),
+        citationSupports
+      );
+    }
+  };
+  const withCitations = (children: ReactNode, node?: MarkdownTreeNode) =>
+    renderWithClaimCitations(
+      children,
+      node ? supportsByBlock.get(node) : undefined,
+      references,
+      onSelectCitation
+    );
 
   return (
     <div className={`luma-prose ${className}`}>
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
+        rehypePlugins={[indexClaims]}
         components={{
-          p({ children }) {
-            return <p>{withCitations(children)}</p>;
+          p({ children, node }) {
+            return <p>{withCitations(children, node as MarkdownTreeNode | undefined)}</p>;
           },
-          li({ children }) {
-            return <li>{withCitations(children)}</li>;
+          li({ children, node }) {
+            return <li>{withCitations(children, node as MarkdownTreeNode | undefined)}</li>;
           },
-          td({ children }) {
-            return <td>{withCitations(children)}</td>;
+          td({ children, node }) {
+            return <td>{withCitations(children, node as MarkdownTreeNode | undefined)}</td>;
           },
-          th({ children }) {
-            return <th>{withCitations(children)}</th>;
+          th({ children, node }) {
+            return <th>{withCitations(children, node as MarkdownTreeNode | undefined)}</th>;
           },
-          blockquote({ children }) {
-            return <blockquote>{withCitations(children)}</blockquote>;
+          blockquote({ children, node }) {
+            return (
+              <blockquote>{withCitations(children, node as MarkdownTreeNode | undefined)}</blockquote>
+            );
           },
-          h1({ children }) {
-            return <h1>{withCitations(children)}</h1>;
+          h1({ children, node }) {
+            return <h1>{withCitations(children, node as MarkdownTreeNode | undefined)}</h1>;
           },
-          h2({ children }) {
-            return <h2>{withCitations(children)}</h2>;
+          h2({ children, node }) {
+            return <h2>{withCitations(children, node as MarkdownTreeNode | undefined)}</h2>;
           },
-          h3({ children }) {
-            return <h3>{withCitations(children)}</h3>;
+          h3({ children, node }) {
+            return <h3>{withCitations(children, node as MarkdownTreeNode | undefined)}</h3>;
           },
-          h4({ children }) {
-            return <h4>{withCitations(children)}</h4>;
+          h4({ children, node }) {
+            return <h4>{withCitations(children, node as MarkdownTreeNode | undefined)}</h4>;
+          },
+          h5({ children, node }) {
+            return <h5>{withCitations(children, node as MarkdownTreeNode | undefined)}</h5>;
+          },
+          h6({ children, node }) {
+            return <h6>{withCitations(children, node as MarkdownTreeNode | undefined)}</h6>;
           },
           a({ href, children }) {
             if (!isSafeHref(href)) {

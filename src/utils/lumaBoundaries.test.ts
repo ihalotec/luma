@@ -6,6 +6,7 @@ import { generateHtmlTool, streamChatCompletion, StreamInterruptedError } from '
 import type { Attachment, ChatMessage, CitationSupport, SearchReference } from '../types/chat';
 import {
   buildConversationContextSummary,
+  collectUnambiguousClaimSupports,
   completeRunningActivitySteps,
   excludeSkippedPdfs,
   finalizeActivitySteps,
@@ -754,7 +755,6 @@ test('Gemini groundingSupports merges duplicate chunk URLs and slices UTF-8 byte
       yield {
         candidates: [
           {
-            content: { parts: [{ text: answerText }] },
             groundingMetadata: {
               webSearchQueries: ['café latency'],
               groundingChunks: [
@@ -771,6 +771,23 @@ test('Gemini groundingSupports merges duplicate chunk URLs and slices UTF-8 byte
                   segment: { startIndex: start2, endIndex: end2, partIndex: 0 },
                   groundingChunkIndices: [1],
                 },
+                { segment: { text: 'SYNTHETIC_UNPUBLISHED_METADATA' }, groundingChunkIndices: [0] },
+                { segment: { partIndex: 1, text: seg1 }, groundingChunkIndices: [0] },
+                { segment: { partIndex: 42, text: seg1 }, groundingChunkIndices: [1] },
+                { segment: { partIndex: 42, startIndex: start2, endIndex: end2 }, groundingChunkIndices: [0] },
+                { segment: { startIndex: 1, endIndex: 3, text: seg1 }, groundingChunkIndices: [1] },
+              ],
+            },
+          },
+        ],
+      };
+      yield {
+        candidates: [
+          {
+            content: {
+              parts: [
+                { text: answerText },
+                { text: 'SYNTHETIC_THOUGHT_ONLY', thought: true },
               ],
             },
             finishReason: 'STOP',
@@ -798,6 +815,7 @@ test('Gemini groundingSupports merges duplicate chunk URLs and slices UTF-8 byte
     body: JSON.stringify({ model: 'gemini', messages: [{ role: 'user', content: 'compare' }] }),
   });
   const body = await res.text();
+  assert.doesNotMatch(body, /SYNTHETIC_(?:UNPUBLISHED_METADATA|THOUGHT_ONLY)/);
   const frames = body
     .split('\n\n')
     .filter((f) => f.startsWith('data: '))
@@ -946,4 +964,140 @@ test('explicit upstream timeout aborts idle provider and surfaces clear error st
   assert.match(text, /did not send data within/i);
   assert.match(text, /"status":"failed"/);
   assert.doesNotMatch(text, /"done":true/);
+});
+
+test('two Gemini events sharing parts[0] with delayed citation metadata fall back to Sources-only, while event-local offsets bind strictly', async (t) => {
+  const previousGeminiKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = 'synthetic-gemini-key';
+  let scenario: 'delayed-metadata' | 'event-local' = 'delayed-metadata';
+
+  const app = createApp({
+    geminiApiKey: 'synthetic-gemini-key',
+    geminiStreamOverride: async function* () {
+      if (scenario === 'delayed-metadata') {
+        yield {
+          candidates: [{ content: { parts: [{ text: 'First parts-zero claim. ' }] } }],
+        };
+        yield {
+          candidates: [{ content: { parts: [{ text: 'Second parts-zero claim.' }] } }],
+        };
+        yield {
+          candidates: [
+            {
+              groundingMetadata: {
+                webSearchQueries: ['two event parts zero'],
+                groundingChunks: [
+                  { web: { uri: 'https://source-a.example.com/1', title: 'Source One' } },
+                  { web: { uri: 'https://source-b.example.com/2', title: 'Source Two' } },
+                ],
+                groundingSupports: [
+                  {
+                    segment: { partIndex: 0, startIndex: 0, endIndex: 23 },
+                    groundingChunkIndices: [0],
+                  },
+                  {
+                    segment: { startIndex: 0, endIndex: 24 },
+                    groundingChunkIndices: [1],
+                  },
+                ],
+              },
+              finishReason: 'STOP',
+            },
+          ],
+        };
+        return;
+      }
+
+      // Event-local: Event 1 has parts[0], Event 2 also has parts[0] + its own groundingMetadata
+      yield {
+        candidates: [{ content: { parts: [{ text: 'Alpha prefix text. ' }] } }],
+      };
+      yield {
+        candidates: [
+          {
+            content: { parts: [{ text: 'Beta local claim.' }] },
+            groundingMetadata: {
+              groundingChunks: [
+                { web: { uri: 'https://local.example.com/beta', title: 'Beta Source' } },
+                { web: { uri: 'https://overflow.example.com/out', title: 'Overflow Source' } },
+              ],
+              groundingSupports: [
+                {
+                  segment: { partIndex: 0, startIndex: 0, endIndex: 17 },
+                  groundingChunkIndices: [0],
+                },
+                {
+                  segment: { partIndex: 0, startIndex: 0, endIndex: 25 },
+                  groundingChunkIndices: [1],
+                },
+              ],
+            },
+            finishReason: 'STOP',
+          },
+        ],
+      };
+    },
+  });
+
+  const server = app.listen(0, '127.0.0.1');
+  t.after(() => {
+    if (previousGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = previousGeminiKey;
+    return new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve()))
+    );
+  });
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+
+  // 1. Two parts[0] events + delayed metadata -> Sources populated, ZERO inline citationSupports
+  const delayedRes = await fetch(`http://127.0.0.1:${address.port}/api/chat/stream`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: 'gemini', messages: [{ role: 'user', content: 'delayed' }] }),
+  });
+  const delayedFrames = (await delayedRes.text())
+    .split('\n\n')
+    .filter((f) => f.startsWith('data: '))
+    .map((f) => JSON.parse(f.slice(6)) as { references?: SearchReference[]; citationSupports?: CitationSupport[] });
+
+  const delayedRefs = [...delayedFrames].reverse().find((f) => Array.isArray(f.references))?.references ?? [];
+  const delayedSupports =
+    [...delayedFrames].reverse().find((f) => Array.isArray(f.citationSupports))?.citationSupports ?? [];
+  assert.equal(delayedRefs.length, 2, 'Sources must still be shown when delayed supports are ambiguous');
+  assert.equal(delayedSupports.length, 0, 'Ambiguous delayed supports across two parts[0] events must not produce inline citations');
+
+  // 2. Two parts[0] events + metadata in Event 2 -> [0,17) binds strictly to Event 2 parts[0], out-of-local-bounds rejected
+  scenario = 'event-local';
+  const localRes = await fetch(`http://127.0.0.1:${address.port}/api/chat/stream`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: 'gemini', messages: [{ role: 'user', content: 'local' }] }),
+  });
+  const localFrames = (await localRes.text())
+    .split('\n\n')
+    .filter((f) => f.startsWith('data: '))
+    .map((f) => JSON.parse(f.slice(6)) as { references?: SearchReference[]; citationSupports?: CitationSupport[] });
+
+  const localRefs = [...localFrames].reverse().find((f) => Array.isArray(f.references))?.references ?? [];
+  const localSupports =
+    [...localFrames].reverse().find((f) => Array.isArray(f.citationSupports))?.citationSupports ?? [];
+  assert.equal(localRefs.length, 2);
+  assert.equal(localSupports.length, 1);
+  assert.equal(localSupports[0].text, 'Beta local claim.');
+  assert.deepEqual(localSupports[0].sourceIds, [localRefs[0].id]);
+});
+
+test('citation supports require one whole visible claim in the answer', () => {
+  const support = { id: 'support-1', text: 'Reusable claim.', sourceIds: ['ref-1'] };
+  const index = (...texts: string[]) =>
+    collectUnambiguousClaimSupports(
+      texts.map((text, block) => ({ block, text })),
+      [support]
+    );
+  assert.deepEqual([...index('Unrelated.', 'Reusable claim.')], [[1, [support]]]);
+  assert.equal(index('Reusable claim.', 'Reusable claim.').size, 0);
+  assert.equal(index('Reusable claim. Reusable\nclaim.').size, 0);
+  assert.equal(index('NonReusable claim.').size, 0);
 });

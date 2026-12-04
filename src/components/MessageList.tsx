@@ -284,8 +284,6 @@ export function MessageList({
                       <MarkdownRenderer
                         content={msg.content}
                         references={msg.references}
-                        citationSupports={msg.citationSupports}
-                        onSelectCitation={(ref) => onOpenSources(msg.id, ref)}
                       />
                     )}
                     <div
@@ -322,7 +320,7 @@ export function MessageList({
                       <MarkdownRenderer
                         content={msg.content}
                         references={msg.references}
-                        citationSupports={msg.citationSupports}
+                        citationSupports={msg.streamStatus === 'done' ? msg.citationSupports : undefined}
                         onSelectCitation={(ref) => onOpenSources(msg.id, ref)}
                       />
                     ) : isCurrentlyStreaming ? (

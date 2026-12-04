@@ -476,7 +476,7 @@ test('browser E2E on Elysia 2 + Bun: Activity & Sources, citations/mobile drawer
                 content: {
                   parts: [
                     {
-                      text: 'Note [1] in plain prose stays unclickable. Elysia 2 serves native Bun streams. Accessible drawers keep mobile sources readable.',
+                      text: 'Note [1] in plain prose stays unclickable. **Elysia 2 serves native Bun streams.** Accessible drawers keep mobile sources readable.\n\nRepeated claim should not gain a chip.\n\nRepeated claim should not gain a chip.\n\n- Nested parent claim has no inline chip.\n  - Child detail.\n\nNested parent claim has no inline chip.\n\n##### Lower heading claim has no inline chip.\n\n###### Another lower heading claim has no inline chip.\n\nLower heading claim has no inline chip.\n\nAnother lower heading claim has no inline chip.',
                     },
                   ],
                 },
@@ -487,7 +487,75 @@ test('browser E2E on Elysia 2 + Bun: Activity & Sources, citations/mobile drawer
                       groundingChunkIndices: [0, 2],
                     },
                     {
+                      segment: { text: 'SYNTHETIC_UNPUBLISHED_GROUNDING' },
+                      groundingChunkIndices: [1],
+                    },
+                    {
                       segment: { text: 'Accessible drawers keep mobile sources readable.' },
+                      groundingChunkIndices: [1],
+                    },
+                    {
+                      segment: { text: 'Repeated claim should not gain a chip.' },
+                      groundingChunkIndices: [0],
+                    },
+                    {
+                      segment: { text: 'Nested parent claim has no inline chip.' },
+                      groundingChunkIndices: [0],
+                    },
+                    {
+                      segment: { text: 'Lower heading claim has no inline chip.' },
+                      groundingChunkIndices: [0],
+                    },
+                    {
+                      segment: { text: 'Another lower heading claim has no inline chip.' },
+                      groundingChunkIndices: [0],
+                    },
+                  ],
+                },
+                finishReason: 'STOP',
+              },
+            ],
+          })
+        );
+        res.end();
+      },
+    },
+    // Turn G1b: Two Gemini events both have parts[0], followed by delayed citation metadata
+    // Unprovable span must stay in Sources only with ZERO inline citation buttons
+    {
+      name: 'gemini-two-events-delayed-citations',
+      handle: (_req, res) => {
+        res.writeHead(200, {
+          'Content-Type': 'application/x-ndjson; charset=utf-8',
+          'Cache-Control': 'no-cache',
+        });
+        res.write(
+          geminiChunkLine({
+            candidates: [{ content: { parts: [{ text: 'First parts-zero sentence. ' }] } }],
+          })
+        );
+        res.write(
+          geminiChunkLine({
+            candidates: [{ content: { parts: [{ text: 'Second parts-zero sentence.' }] } }],
+          })
+        );
+        res.write(
+          geminiChunkLine({
+            candidates: [
+              {
+                groundingMetadata: {
+                  webSearchQueries: ['delayed parts zero'],
+                  groundingChunks: [
+                    { web: { uri: 'https://delayed-a.example.com/doc', title: 'Delayed Source Alpha' } },
+                    { web: { uri: 'https://delayed-b.example.com/doc', title: 'Delayed Source Beta' } },
+                  ],
+                  groundingSupports: [
+                    {
+                      segment: { partIndex: 0, startIndex: 0, endIndex: 26 },
+                      groundingChunkIndices: [0],
+                    },
+                    {
+                      segment: { startIndex: 0, endIndex: 27 },
                       groundingChunkIndices: [1],
                     },
                   ],
@@ -622,10 +690,22 @@ test('browser E2E on Elysia 2 + Bun: Activity & Sources, citations/mobile drawer
         throw new Error('Expected duplicate URL in groundingChunks to merge into Sources (2)');
       }
 
-      // Verify ONLY the 2 grounded claims get clickable inline buttons (plain [1] stays unclickable text)
+      // Verify ONLY the 2 grounded claims get clickable inline buttons (plain [1] and ambiguous/nested/lower-heading claims stay unclickable)
       const geminiProseButtons = geminiArticle.locator('.luma-prose button');
       if ((await geminiProseButtons.count()) !== 2) {
         throw new Error('Expected exactly 2 grounded inline citation buttons, got ' + (await geminiProseButtons.count()));
+      }
+
+      if ((await geminiArticle.getByText('Repeated claim should not gain a chip.', { exact: true }).count()) !== 2) {
+        throw new Error('Both ambiguous claim locations must retain text and remain uncited');
+      }
+
+      for (const selector of ['li', 'h5', 'h6']) {
+        const context = geminiArticle.locator('.luma-prose ' + selector).filter({ hasText: /claim has no inline chip/ }).first();
+        await context.waitFor({ state: 'visible' });
+        if (await context.locator('button[data-source-id]').count()) {
+          throw new Error('Ambiguous claim incorrectly gained a chip in ' + selector);
+        }
       }
 
       // Activity 1 must still be expanded independently, Gemini Activity starts collapsed
@@ -645,21 +725,23 @@ test('browser E2E on Elysia 2 + Bun: Activity & Sources, citations/mobile drawer
       }
       const pageBody = await page.locator('body').innerText();
       if (
+        pageBody.includes('SYNTHETIC_UNPUBLISHED_GROUNDING') ||
         pageBody.includes('PRIVATE_GEMINI_THOUGHT_MUST_NOT_LEAK') ||
         pageBody.includes('PRIVATE_LUNA_SPLIT_REASONING') ||
         pageBody.includes('PRIVATE_LUNA_REASONING_FIELD') ||
         pageBody.includes('Reasoning notes')
       ) {
-        throw new Error('Private reasoning leaked to DOM');
+        throw new Error('Private reasoning or unpublished metadata leaked to DOM');
       }
       const storedHistory = await page.evaluate(() => window.localStorage.getItem('luma_workspace_threads_v2') || '');
       if (
+        storedHistory.includes('SYNTHETIC_UNPUBLISHED_GROUNDING') ||
         storedHistory.includes('PRIVATE_GEMINI_THOUGHT_MUST_NOT_LEAK') ||
         storedHistory.includes('PRIVATE_LUNA_SPLIT_REASONING') ||
         storedHistory.includes('PRIVATE_LUNA_REASONING_FIELD') ||
         /"thinking"\s*:/.test(storedHistory)
       ) {
-        throw new Error('Private reasoning leaked into persisted localStorage history');
+        throw new Error('Private reasoning or unpublished metadata leaked into persisted localStorage history');
       }
 
       // Desktop claim citation #1 -> right <aside aria-label="Sources"> highlights ref-1 (Elysia 2 Docs)
@@ -690,6 +772,19 @@ test('browser E2E on Elysia 2 + Bun: Activity & Sources, citations/mobile drawer
       await mobileDrawer.waitFor({ state: 'hidden', timeout: 5000 });
       await page.setViewportSize({ width: 1440, height: 900 });
       await page.keyboard.press('Control+b');
+
+      // Turn G1b: Two Gemini parts[0] events + delayed citation metadata -> Sources shown, ZERO inline buttons
+      await input.fill('Two parts zero events with delayed citations');
+      await input.press('Enter');
+      const delayedArticle = page.locator('main article').nth(3);
+      await delayedArticle.getByText('First parts-zero sentence. Second parts-zero sentence.').waitFor({ state: 'visible', timeout: 15000 });
+      await delayedArticle.getByRole('button', { name: 'Copy response' }).waitFor({ state: 'visible', timeout: 10000 });
+      if ((await delayedArticle.getByText('Sources (2)').count()) === 0) {
+        throw new Error('Expected Sources (2) card header for two-event parts[0] delayed metadata fallback');
+      }
+      if ((await delayedArticle.locator('.luma-prose button[data-source-id]').count()) !== 0) {
+        throw new Error('Delayed citation metadata across two parts[0] events must NOT create inline citation buttons');
+      }
     }`,
   ]);
 
@@ -709,7 +804,7 @@ test('browser E2E on Elysia 2 + Bun: Activity & Sources, citations/mobile drawer
       await input.fill('Slow Gemini stream to stop');
       await input.press('Enter');
 
-      const fourthArticle = page.locator('main article').nth(3);
+      const fourthArticle = page.locator('main article').nth(4);
       await fourthArticle.getByText('Partial Gemini streaming text...').waitFor({ state: 'visible', timeout: 15000 });
       await page.getByRole('button', { name: 'Stop generating' }).click();
 
@@ -883,6 +978,64 @@ test('browser E2E on Elysia 2 + Bun: Activity & Sources, citations/mobile drawer
   );
   assert.equal(lunaQueue.length, 0, 'All scripted Luna turns should be consumed cleanly');
   assert.equal(geminiQueue.length, 0, 'All scripted Gemini turns should be consumed cleanly');
+
+  // Reload a previously persisted in-flight answer: keep partial text as interrupted, no inline citation chips.
+  await runPlaywrightCli(session, [
+    'run-code',
+    `async (page) => {
+      const key = 'luma_workspace_threads_v2';
+      await page.evaluate((storageKey) => {
+        const time = Date.now();
+        const threads = JSON.parse(localStorage.getItem(storageKey) || '[]');
+        threads.unshift({
+          id: 'synthetic-reload-stream',
+          title: 'Saved interrupted fixture',
+          createdAt: time,
+          updatedAt: time,
+          pinned: false,
+          messages: [
+            { id: 'reload-ask', role: 'user', content: 'Synthetic reload prompt', createdAt: time },
+            {
+              id: 'reload-answer',
+              role: 'assistant',
+              content: 'Preserved partial answer.',
+              createdAt: time,
+              streamStatus: 'streaming',
+              thinking: 'SYNTHETIC_LEGACY_THOUGHT',
+              activitySteps: [{ id: 'write', kind: 'write', label: 'Writing answer', status: 'running' }],
+              references: [{ id: 'reload-source', index: 1, title: 'Synthetic recovery source', url: 'https://example.com/reload', domain: 'example.com' }],
+              citationSupports: [{ id: 'reload-support', text: 'Preserved partial answer.', sourceIds: ['reload-source'] }],
+            },
+          ],
+        });
+        localStorage.setItem(storageKey, JSON.stringify(threads));
+      }, key);
+      await page.reload();
+      await page.getByRole('button', { name: 'Saved interrupted fixture', exact: true }).click();
+      const article = page.locator('main article').last();
+      await article.getByText('Preserved partial answer.', { exact: true }).waitFor({ state: 'visible' });
+      const alert = article.getByRole('alert');
+      await alert.getByText('Response interrupted (partial answer above)').waitFor({ state: 'visible' });
+      await alert.getByRole('button', { name: /Try again/i }).waitFor({ state: 'visible' });
+      if (await article.locator('.luma-prose button[data-source-id]').count()) {
+        throw new Error('Reloaded partial response unexpectedly shows an inline citation');
+      }
+      const saved = await page.evaluate(
+        (storageKey) =>
+          JSON.parse(localStorage.getItem(storageKey) || '[]').find((thread) => thread.id === 'synthetic-reload-stream').messages[1],
+        key
+      );
+      if (
+        saved.streamStatus !== 'interrupted' ||
+        saved.thinking !== undefined ||
+        saved.citationSupports !== undefined ||
+        saved.activitySteps[0].status !== 'interrupted' ||
+        saved.references[0].id !== 'reload-source'
+      ) {
+        throw new Error('Restored partial chat must be sanitized and preserve the generic Sources list');
+      }
+    }`,
+  ]);
 
   // Verify zero browser console errors
   const consoleOutput = await runPlaywrightCli(session, ['console', 'error']);
