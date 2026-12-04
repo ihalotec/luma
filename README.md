@@ -16,8 +16,14 @@ Luma is a minimalist, responsive ChatGPT-style workspace focused on everyday con
    - See [`.env.example`](.env.example). Never expose API keys to the browser.
    - PDF input is not supported by this integration. Attach the document text as TXT or Markdown. Printing a generated document to PDF is unaffected.
 2. Run locally:
-   - `npm run dev` — starts the Express + Vite full-stack server on port `3000`.
+   - `npm run dev` (or `bun server.ts`) — starts the **Elysia 2** (`elysia@2.0.0-rc.7`, pre-release RC) + Vite full-stack server on **Bun** (`1.4.5`, pinned in `package.json` & `bun.lock`) on port `3000`.
    - `npm test` — runs unit & API regression tests (`node:test` via `tsx`).
-   - `npm run test:e2e` — runs synthetic browser E2E tests against a local server + fake upstream (no real API key required).
+   - `npm run test:bun` — runs the Elysia 2 on Bun compatibility suite (`bun test tests/elysia.compat.test.ts`).
+   - `npm run test:e2e` — runs synthetic browser E2E tests against a local server + fake upstreams (no real API key required).
    - `npm run lint` — runs TypeScript type checking (`tsc --noEmit`).
    - `npm run build` — builds the production frontend bundle into `dist/`.
+
+### Runtime Note & Rollback (Elysia 2 RC)
+- The backend HTTP adapter targets **Elysia `2.0.0-rc.7`** (release candidate; APIs verified against Elysia v2 docs and `tests/elysia.compat.test.ts`) on **Bun `1.4.5`**, with `bun.lock` committed.
+- **Rollback to Express**: set `LUMA_ADAPTER=express` (or run `npm run dev:express` / `npm run start:express` with Node/tsx) to fall back immediately to `src/server/expressApp.ts` without changing any provider or SSE logic.
+

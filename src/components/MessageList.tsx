@@ -15,7 +15,7 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import type { ChatMessage, StudioArtifact } from '../types/chat';
+import type { ChatMessage, SearchReference, StudioArtifact } from '../types/chat';
 import { computeDocumentStats, formatFileSize, isPdfAttachment } from '../utils/chatLogic';
 import { sanitizeSvgMarkup, svgToDataUrl } from '../utils/svgSanitizer';
 import { AssistantMetaBlocks } from './AssistantMetaBlocks';
@@ -27,6 +27,10 @@ interface MessageListProps {
   isStreaming: boolean;
   activeArtifactId: string | null;
   highlightedMessageId?: string | null;
+  expandedActivityById: Record<string, boolean>;
+  onToggleActivityExpanded: (messageId: string) => void;
+  activeSourcesMessageId: string | null;
+  onOpenSources: (messageId: string, ref?: SearchReference) => void;
   onOpenArtifact: (artifact: StudioArtifact) => void;
   onRegenerate: (assistantMessageId: string) => void;
   onEditUserMessage: (messageId: string, nextContent: string) => void;
@@ -40,6 +44,10 @@ export function MessageList({
   isStreaming,
   activeArtifactId,
   highlightedMessageId = null,
+  expandedActivityById,
+  onToggleActivityExpanded,
+  activeSourcesMessageId,
+  onOpenSources,
   onOpenArtifact,
   onRegenerate,
   onEditUserMessage,
@@ -51,7 +59,6 @@ export function MessageList({
   const [speakingId, setSpeakingId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState('');
-  const [expandedRefsId, setExpandedRefsId] = useState<string | null>(null);
   const [lightboxImage, setLightboxImage] = useState<{ src: string; name: string } | null>(null);
 
   const handleCopy = async (id: string, text: string) => {
@@ -225,15 +232,24 @@ export function MessageList({
           );
         }
 
-        // Assistant message with expandable Perplexity-style activity, thinking, references & rich UI blocks
+        // Assistant message with expandable Perplexity-style activity, sources & rich UI blocks
         const hasRefs = Boolean(msg.references && msg.references.length > 0);
         const hasSteps = Boolean(msg.activitySteps && msg.activitySteps.length > 0);
+        const isStopped = !isCurrentlyStreaming && msg.streamStatus === 'stopped';
+        const isInterrupted =
+          !isCurrentlyStreaming &&
+          (msg.streamStatus === 'interrupted' ||
+            (Boolean(msg.error) && /interrupted before completion/i.test(msg.error ?? '')));
         const hasMeta =
           hasSteps ||
           isCurrentlyStreaming ||
-          Boolean(msg.thinking) ||
+          isStopped ||
+          typeof msg.thinkingDurationMs === 'number' ||
           Boolean(msg.searchQueries && msg.searchQueries.length > 0) ||
           hasRefs;
+
+        const isActivityExpanded = Boolean(expandedActivityById[msg.id]);
+        const isSourcesOpenForMsg = activeSourcesMessageId === msg.id;
 
         return (
           <article key={msg.id} className="group flex items-start gap-3.5">
@@ -243,25 +259,34 @@ export function MessageList({
 
             <div className="min-w-0 flex-1">
               <div className="w-full min-w-0 text-neutral-900 dark:text-[#ECECEC]">
+                {hasMeta && (
+                  <AssistantMetaBlocks
+                    messageId={msg.id}
+                    thinkingDurationMs={msg.thinkingDurationMs}
+                    startedAt={msg.startedAt}
+                    activitySteps={msg.activitySteps}
+                    searchQueries={msg.searchQueries}
+                    references={msg.references}
+                    isStreaming={isCurrentlyStreaming}
+                    hasAnswerContent={Boolean(msg.content)}
+                    streamStatus={msg.streamStatus}
+                    expanded={isActivityExpanded}
+                    onToggleExpanded={() => onToggleActivityExpanded(msg.id)}
+                    sourcesOpen={isSourcesOpenForMsg}
+                    onSelectSource={(ref) => onOpenSources(msg.id, ref)}
+                    onOpenSourcesPanel={() => onOpenSources(msg.id)}
+                  />
+                )}
+
                 {msg.error ? (
                   <>
-                    {hasMeta && (
-                      <AssistantMetaBlocks
-                        thinking={msg.thinking}
-                        thinkingDurationMs={msg.thinkingDurationMs}
-                        startedAt={msg.startedAt}
-                        activitySteps={msg.activitySteps}
-                        searchQueries={msg.searchQueries}
+                    {msg.content && (
+                      <MarkdownRenderer
+                        content={msg.content}
                         references={msg.references}
-                        isStreaming={false}
-                        hasAnswerContent={Boolean(msg.content)}
-                        referencesDrawerOpen={expandedRefsId === msg.id}
-                        onToggleReferencesDrawer={() =>
-                          setExpandedRefsId((prev) => (prev === msg.id ? null : msg.id))
-                        }
+                        onSelectCitation={(ref) => onOpenSources(msg.id, ref)}
                       />
                     )}
-                    {msg.content && <MarkdownRenderer content={msg.content} />}
                     <div
                       role="alert"
                       className="mt-2 flex items-start gap-3 rounded-2xl border border-red-200 bg-red-50/80 px-4 py-3 text-sm text-red-800 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-300"
@@ -269,15 +294,20 @@ export function MessageList({
                       <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
                       <div className="min-w-0 flex-1">
                         <p className="font-medium">
-                          {msg.content
-                            ? 'Response interrupted (partial answer above)'
-                            : 'Could not complete response'}
+                          {isInterrupted
+                            ? msg.content
+                              ? 'Response interrupted (partial answer above)'
+                              : 'Response interrupted before completion'
+                            : msg.content
+                              ? 'Response failed (partial answer above)'
+                              : 'Could not complete response'}
                         </p>
                         <p className="mt-0.5 text-xs opacity-90">{msg.error}</p>
                         <button
                           type="button"
                           onClick={() => onRegenerate(msg.id)}
-                          className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-red-300 bg-white px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50 dark:border-red-800 dark:bg-red-950/60 dark:text-red-200 dark:hover:bg-red-900/50"
+                          disabled={isStreaming}
+                          className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-red-300 bg-white px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-50 dark:border-red-800 dark:bg-red-950/60 dark:text-red-200 dark:hover:bg-red-900/50"
                         >
                           <RotateCcw className="h-3 w-3" />
                           <span>Try again</span>
@@ -287,32 +317,40 @@ export function MessageList({
                   </>
                 ) : (
                   <>
-                    {/* Expandable Perplexity-style Activity, Thinking, Search & Sources */}
-                    {hasMeta && (
-                      <AssistantMetaBlocks
-                        thinking={msg.thinking}
-                        thinkingDurationMs={msg.thinkingDurationMs}
-                        startedAt={msg.startedAt}
-                        activitySteps={msg.activitySteps}
-                        searchQueries={msg.searchQueries}
-                        references={msg.references}
-                        isStreaming={isCurrentlyStreaming}
-                        hasAnswerContent={Boolean(msg.content)}
-                        referencesDrawerOpen={expandedRefsId === msg.id}
-                        onToggleReferencesDrawer={() =>
-                          setExpandedRefsId((prev) => (prev === msg.id ? null : msg.id))
-                        }
-                      />
-                    )}
-
                     {msg.content ? (
-                      <MarkdownRenderer content={msg.content} />
+                      <MarkdownRenderer
+                        content={msg.content}
+                        references={msg.references}
+                        onSelectCitation={(ref) => onOpenSources(msg.id, ref)}
+                      />
                     ) : isCurrentlyStreaming ? (
                       <div className="space-y-2.5 py-1" aria-label="Generating response">
                         <div className="h-3.5 w-3/4 animate-pulse rounded-md bg-neutral-200/80 dark:bg-neutral-800" />
                         <div className="h-3.5 w-1/2 animate-pulse rounded-md bg-neutral-200/60 dark:bg-neutral-800/80" />
                       </div>
                     ) : null}
+
+                    {isStopped && (
+                      <div
+                        role="status"
+                        className="mt-2 flex items-center justify-between gap-3 rounded-xl border border-amber-200/90 bg-amber-50/70 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-200"
+                      >
+                        <span className="font-medium">
+                          {msg.content
+                            ? 'Response stopped (partial answer above)'
+                            : 'Response stopped'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onRegenerate(msg.id)}
+                          disabled={isStreaming}
+                          className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-xs font-medium text-amber-900 hover:bg-amber-50 disabled:opacity-50 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-200 dark:hover:bg-amber-900/50"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          <span>Try again</span>
+                        </button>
+                      </div>
+                    )}
 
                     {/* Studio Artifact Card (Document, Slide Deck, HTML, or Visual) */}
                     {msg.artifact && (
@@ -327,7 +365,7 @@ export function MessageList({
               </div>
 
               {/* Quiet Action Bar */}
-              {!isCurrentlyStreaming && !msg.error && msg.content && (
+              {!isCurrentlyStreaming && !msg.error && !isStopped && msg.content && (
                 <div className="mt-2 flex flex-wrap items-center gap-0.5 text-neutral-400">
                   <button
                     type="button"
@@ -366,12 +404,10 @@ export function MessageList({
                   {hasRefs && (
                     <button
                       type="button"
-                      onClick={() =>
-                        setExpandedRefsId((prev) => (prev === msg.id ? null : msg.id))
-                      }
-                      aria-label="Toggle references list"
+                      onClick={() => onOpenSources(msg.id)}
+                      aria-label="Open sources panel"
                       className={`ml-1 inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 ${
-                        expandedRefsId === msg.id
+                        isSourcesOpenForMsg
                           ? 'bg-neutral-100 text-neutral-900 dark:bg-neutral-800 dark:text-neutral-100'
                           : 'text-neutral-500 hover:bg-neutral-100 hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-neutral-200'
                       }`}

@@ -3,12 +3,19 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
+  "engines": {
+    "bun": "1.4.5",
+    "node": ">=22.14.0"
+  },
   "scripts": {
-    "dev": "tsx server.ts",
-    "start": "node server.ts",
+    "dev": "bun server.ts",
+    "start": "bun server.ts",
+    "dev:express": "tsx server.ts",
+    "start:express": "node server.ts",
     "build": "vite build",
     "preview": "vite preview",
     "test": "tsx --test src/utils/*.test.ts",
+    "test:bun": "bun test tests/elysia.compat.test.ts",
     "test:e2e": "tsx --test tests/e2e/chatStream.e2e.ts",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"
@@ -19,6 +26,7 @@
     "@vitejs/plugin-react": "^6.1.1",
     "docx": "^9.16.2",
     "dotenv": "^17.2.3",
+    "elysia": "2.0.0-rc.7",
     "express": "^4.21.2",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
@@ -30,6 +38,8 @@
     "vite": "^8.3.0"
   },
   "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
@@ -37,7 +47,6 @@
     "esbuild": "^0.25.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
-    "typescript": "^7.0.2",
-    "@types/express": "^4.17.21"
+    "typescript": "^7.0.2"
   }
 }

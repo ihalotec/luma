@@ -1,28 +1,40 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import fs from 'node:fs';
-import path from 'node:path';
 import { once } from 'node:events';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
-import express from 'express';
-import { createApp } from '../../server';
+import type { GeminiStreamChunkLike } from '../../src/server/types';
 
 const execFileAsync = promisify(execFile);
 
-interface ScriptedUpstreamTurn {
+interface ScriptedLunaTurn {
   name: string;
-  handle: (res: http.ServerResponse) => void;
+  handle: (req: http.IncomingMessage, res: http.ServerResponse, markAborted: () => void) => void;
+}
+
+interface ScriptedGeminiTurn {
+  name: string;
+  handle: (req: http.IncomingMessage, res: http.ServerResponse, markAborted: () => void) => void;
+}
+
+interface TitleTurnConfig {
+  title: string;
+  delayMs?: number;
 }
 
 interface UpstreamCallRecord {
+  provider: 'luna' | 'gemini';
   model: string;
   userPrompt: string;
 }
 
 function sseFrame(payload: unknown): string {
   return `data: ${JSON.stringify(payload)}\n\n`;
+}
+
+function geminiChunkLine(chunk: GeminiStreamChunkLike): string {
+  return `${JSON.stringify(chunk)}\n`;
 }
 
 async function runPlaywrightCli(session: string, args: string[]): Promise<string> {
@@ -45,8 +57,14 @@ async function runPlaywrightCli(session: string, args: string[]): Promise<string
   }
 }
 
-async function startFakeUpstream(queue: ScriptedUpstreamTurn[]) {
+async function startDualFakeUpstream(params: {
+  lunaQueue: ScriptedLunaTurn[];
+  geminiQueue: ScriptedGeminiTurn[];
+  titleQueue: TitleTurnConfig[];
+}) {
   const chatCalls: UpstreamCallRecord[] = [];
+  const titleCalls: Array<{ provider: 'luna' | 'gemini' }> = [];
+  const abortedTurns: string[] = [];
   let modelsCalls = 0;
 
   const server = http.createServer((req, res) => {
@@ -81,26 +99,107 @@ async function startFakeUpstream(queue: ScriptedUpstreamTurn[]) {
           // Keep empty metadata if malformed
         }
 
-        // Background non-streaming title generation calls should not consume streaming chat turns
         if (!isStreaming) {
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(
-            JSON.stringify({
-              choices: [{ message: { content: 'Synthetic Control Topic' } }],
-            })
-          );
+          titleCalls.push({ provider: 'luna' });
+          const nextTitle = params.titleQueue.shift() ?? { title: 'Luna Auto Topic' };
+          const respond = () => {
+            if (res.writableEnded) return;
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                choices: [{ message: { content: nextTitle.title } }],
+              })
+            );
+          };
+          if (nextTitle.delayMs && nextTitle.delayMs > 0) {
+            setTimeout(respond, nextTitle.delayMs);
+          } else {
+            respond();
+          }
           return;
         }
 
-        chatCalls.push({ model, userPrompt });
-        const nextTurn = queue.shift();
+        chatCalls.push({ provider: 'luna', model, userPrompt });
+        const nextTurn = params.lunaQueue.shift();
         if (!nextTurn) {
           res.writeHead(500, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: { message: 'Unexpected extra upstream request in E2E test.' } }));
+          res.end(JSON.stringify({ error: { message: 'Unexpected extra Luna upstream request in E2E test.' } }));
           return;
         }
-        nextTurn.handle(res);
+        let marked = false;
+        const markAborted = () => {
+          if (!marked) {
+            marked = true;
+            abortedTurns.push(nextTurn.name);
+          }
+        };
+        res.on('close', () => {
+          if (!res.writableEnded) {
+            markAborted();
+          }
+        });
+        nextTurn.handle(req, res, markAborted);
       });
+      return;
+    }
+
+    if (req.method === 'POST' && req.url === '/gemini/stream') {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        let model = 'gemini-4-hydrogen';
+        let userPrompt = '';
+        try {
+          const parsed = JSON.parse(raw) as {
+            model?: string;
+            contents?: Array<{ role?: string; parts?: Array<{ text?: string }> }>;
+          };
+          model = String(parsed.model ?? model);
+          const lastUser = [...(parsed.contents ?? [])]
+            .reverse()
+            .find((entry) => entry.role === 'user');
+          userPrompt = lastUser?.parts?.map((p) => p.text ?? '').join('') ?? '';
+        } catch {
+          // Ignore
+        }
+        chatCalls.push({ provider: 'gemini', model, userPrompt });
+        const nextTurn = params.geminiQueue.shift();
+        if (!nextTurn) {
+          res.writeHead(500, { 'Content-Type': 'text/plain' });
+          res.end('Unexpected extra Gemini upstream request in E2E test.');
+          return;
+        }
+        let marked = false;
+        const markAborted = () => {
+          if (!marked) {
+            marked = true;
+            abortedTurns.push(nextTurn.name);
+          }
+        };
+        res.on('close', () => {
+          if (!res.writableEnded) {
+            markAborted();
+          }
+        });
+        nextTurn.handle(req, res, markAborted);
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && req.url === '/gemini/title') {
+      titleCalls.push({ provider: 'gemini' });
+      const nextTitle = params.titleQueue.shift() ?? { title: 'Gemini Auto Topic' };
+      const respond = () => {
+        if (res.writableEnded) return;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ title: nextTitle.title }));
+      };
+      if (nextTitle.delayMs && nextTitle.delayMs > 0) {
+        setTimeout(respond, nextTitle.delayMs);
+      } else {
+        respond();
+      }
       return;
     }
 
@@ -114,97 +213,108 @@ async function startFakeUpstream(queue: ScriptedUpstreamTurn[]) {
   assert.ok(address && typeof address !== 'string');
 
   return {
-    baseUrl: `http://127.0.0.1:${address.port}/v1`,
+    origin: `http://127.0.0.1:${address.port}`,
+    lunaBaseUrl: `http://127.0.0.1:${address.port}/v1`,
     getChatCalls: () => [...chatCalls],
+    getTitleCalls: () => [...titleCalls],
+    getAbortedTurns: () => [...abortedTurns],
     getModelsCalls: () => modelsCalls,
     close: () =>
-      new Promise<void>((resolve, reject) =>
-        server.close((err) => (err ? reject(err) : resolve()))
-      ),
+      new Promise<void>((resolve, reject) => {
+        server.closeAllConnections?.();
+        server.close((err) => (err ? reject(err) : resolve()));
+      }),
   };
 }
 
-async function startTestAppServer(upstreamBaseUrl: string) {
-  const app = createApp({
-    upstreamBaseUrl,
-    apiKey: 'synthetic-e2e-test-key',
+async function startBunElysiaServer(lunaBaseUrl: string, geminiOrigin: string) {
+  const proc = spawn('bun', ['run', 'tests/e2e/bunE2eServer.ts'], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      LUMA_E2E_LUNA_BASE_URL: lunaBaseUrl,
+      LUMA_E2E_GEMINI_ORIGIN: geminiOrigin,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
   });
 
-  const distPath = path.resolve(process.cwd(), 'dist');
-  const indexHtmlPath = path.join(distPath, 'index.html');
-  let viteClose: (() => Promise<void>) | null = null;
+  const origin = await new Promise<string>((resolve, reject) => {
+    let stdoutBuf = '';
+    let stderrBuf = '';
+    const timer = setTimeout(() => {
+      proc.kill('SIGKILL');
+      reject(new Error(`Timed out waiting for Bun Elysia E2E server. stderr: ${stderrBuf}`));
+    }, 15_000);
 
-  if (fs.existsSync(indexHtmlPath)) {
-    app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      res.sendFile(indexHtmlPath);
+    proc.stdout.on('data', (chunk) => {
+      stdoutBuf += chunk.toString('utf8');
+      const match = /^READY (http:\/\/[^\r\n]+)/m.exec(stdoutBuf);
+      if (match) {
+        clearTimeout(timer);
+        resolve(match[1]);
+      }
     });
-  } else {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false, ws: false },
-      plugins: [
-        {
-          name: 'disable-hmr-client-ws-e2e',
-          transform(code, id) {
-            if (
-              id.endsWith('/vite/dist/client/client.mjs') ||
-              id.endsWith('\\vite\\dist\\client\\client.mjs') ||
-              id === '/@vite/client'
-            ) {
-              return code.replace(
-                /transport\.connect\(createHMRHandler\(handleMessage\)\);?/g,
-                '/* HMR WebSocket disabled */'
-              );
-            }
-            return null;
-          },
-        },
-      ],
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-    viteClose = () => vite.close();
-  }
 
-  const server = app.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const address = server.address();
-  assert.ok(address && typeof address !== 'string');
+    proc.stderr.on('data', (chunk) => {
+      stderrBuf += chunk.toString('utf8');
+    });
+
+    proc.once('exit', (code) => {
+      clearTimeout(timer);
+      reject(new Error(`Bun Elysia E2E server exited prematurely (${code}): ${stderrBuf}`));
+    });
+  });
 
   return {
-    origin: `http://127.0.0.1:${address.port}`,
+    origin,
     close: async () => {
-      if (viteClose) await viteClose();
-      await new Promise<void>((resolve, reject) =>
-        server.close((err) => (err ? reject(err) : resolve()))
-      );
+      if (proc.exitCode === null) {
+        proc.kill('SIGTERM');
+        await Promise.race([
+          once(proc, 'exit'),
+          new Promise((r) => setTimeout(r, 2000)).then(() => {
+            if (proc.exitCode === null) proc.kill('SIGKILL');
+          }),
+        ]);
+      }
     },
   };
 }
 
-test('browser E2E: control success stream and interrupted stream with single-request retry', async (t) => {
-  const queue: ScriptedUpstreamTurn[] = [
-    // Turn 1: Control success — streamed chunks + explicit finish_reason stop + [DONE]
+test('browser E2E on Elysia 2 + Bun: Activity & Sources, citations/mobile drawer, Stop/abort, truncated SSE/error + Retry, and auto-title guards across Luna & Gemini', async (t) => {
+  let stopGateRelease: (() => void) | null = null;
+
+  const lunaQueue: ScriptedLunaTurn[] = [
+    // Turn L1: Luna normal answer WITHOUT web search (verifies no fabricated research step or private reasoning)
     {
-      name: 'control-success',
-      handle: (res) => {
+      name: 'luna-no-search',
+      handle: (_req, res) => {
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache',
           Connection: 'keep-alive',
         });
-        res.write(sseFrame({ choices: [{ delta: { content: 'Synthetic control ' } }] }));
-        res.write(sseFrame({ choices: [{ delta: { content: 'answer complete.' } }] }));
+        res.write(
+          sseFrame({
+            choices: [
+              {
+                delta: {
+                  content:
+                    '<think>PRIVATE_LUNA_REASONING_SHOULD_NOT_RENDER</think>Luna direct answer without web search.',
+                },
+              },
+            ],
+          })
+        );
         res.write(sseFrame({ choices: [{ delta: {}, finish_reason: 'stop' }] }));
         res.write('data: [DONE]\n\n');
         res.end();
       },
     },
-    // Turn 2: Interrupted — sends one partial chunk then closes stream WITHOUT completion signal
+    // Turn L2: Retry recovery after truncated final SSE frame
     {
-      name: 'interrupted-partial',
-      handle: (res) => {
+      name: 'luna-retry-after-truncated-eof',
+      handle: (_req, res) => {
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache',
@@ -212,16 +322,26 @@ test('browser E2E: control success stream and interrupted stream with single-req
         });
         res.write(
           sseFrame({
-            choices: [{ delta: { content: 'Partial synthetic chunk before disconnect.' } }],
+            choices: [{ delta: { content: 'Recovered cleanly after truncated frame.' } }],
           })
         );
+        res.write(sseFrame({ choices: [{ delta: {}, finish_reason: 'stop' }] }));
+        res.write('data: [DONE]\n\n');
         res.end();
       },
     },
-    // Turn 3: Retry recovery — sends full response + valid completion signal
+    // Turn L3: Upstream 500 failure
     {
-      name: 'retry-success',
-      handle: (res) => {
+      name: 'luna-http-500',
+      handle: (_req, res) => {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Synthetic provider outage' } }));
+      },
+    },
+    // Turn L4: Retry recovery after 500 failure
+    {
+      name: 'luna-retry-after-500',
+      handle: (_req, res) => {
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache',
@@ -229,9 +349,54 @@ test('browser E2E: control success stream and interrupted stream with single-req
         });
         res.write(
           sseFrame({
-            choices: [{ delta: { content: 'Recovered synthetic answer after retry.' } }],
+            choices: [{ delta: { content: 'Recovered after HTTP 500 error.' } }],
           })
         );
+        res.write(sseFrame({ choices: [{ delta: {}, finish_reason: 'stop' }] }));
+        res.write('data: [DONE]\n\n');
+        res.end();
+      },
+    },
+    // Turn L5: Manual-rename race chat (normal Luna reply; delayed title returns later)
+    {
+      name: 'luna-manual-rename-race',
+      handle: (_req, res) => {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+        });
+        res.write(sseFrame({ choices: [{ delta: { content: 'Reply for manual rename test.' } }] }));
+        res.write(sseFrame({ choices: [{ delta: {}, finish_reason: 'stop' }] }));
+        res.write('data: [DONE]\n\n');
+        res.end();
+      },
+    },
+    // Turn L6: Temporary chat turn (must NOT call /api/chat/title)
+    {
+      name: 'luna-temp-chat',
+      handle: (_req, res) => {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+        });
+        res.write(sseFrame({ choices: [{ delta: { content: 'Temporary reply.' } }] }));
+        res.write(sseFrame({ choices: [{ delta: {}, finish_reason: 'stop' }] }));
+        res.write('data: [DONE]\n\n');
+        res.end();
+      },
+    },
+    // Turn L7: Chat with auto-titles disabled in Settings (must NOT call /api/chat/title)
+    {
+      name: 'luna-titles-disabled',
+      handle: (_req, res) => {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+        });
+        res.write(sseFrame({ choices: [{ delta: { content: 'Reply when auto-title disabled.' } }] }));
         res.write(sseFrame({ choices: [{ delta: {}, finish_reason: 'stop' }] }));
         res.write('data: [DONE]\n\n');
         res.end();
@@ -239,11 +404,96 @@ test('browser E2E: control success stream and interrupted stream with single-req
     },
   ];
 
-  const upstream = await startFakeUpstream(queue);
-  const appServer = await startTestAppServer(upstream.baseUrl);
+  const geminiQueue: ScriptedGeminiTurn[] = [
+    // Turn G1: Gemini answer WITH search queries, references, inline citations, and thought part
+    {
+      name: 'gemini-with-search',
+      handle: (_req, res) => {
+        res.writeHead(200, {
+          'Content-Type': 'application/x-ndjson; charset=utf-8',
+          'Cache-Control': 'no-cache',
+        });
+        res.write(
+          geminiChunkLine({
+            candidates: [
+              {
+                groundingMetadata: {
+                  webSearchQueries: ['elysia 2 bun streaming', 'perplexity citations ux'],
+                  groundingChunks: [
+                    { web: { uri: 'https://example.com/elysia-docs', title: 'Elysia 2 Docs' } },
+                    { web: { uri: 'https://example.org/citation-ux', title: 'Citation Drawer UX' } },
+                  ],
+                },
+                content: {
+                  parts: [{ text: 'PRIVATE_GEMINI_THOUGHT_MUST_NOT_LEAK', thought: true }],
+                },
+              },
+            ],
+          })
+        );
+        res.write(
+          geminiChunkLine({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: 'Gemini answer with grounded citations [1] and drawer link [2].',
+                    },
+                  ],
+                },
+                finishReason: 'STOP',
+              },
+            ],
+          })
+        );
+        res.end();
+      },
+    },
+    // Turn G2: Slow Gemini stream interrupted by Stop button (tests upstream abort propagation)
+    {
+      name: 'gemini-stop-abort',
+      handle: (_req, res, markAborted) => {
+        res.writeHead(200, {
+          'Content-Type': 'application/x-ndjson; charset=utf-8',
+          'Cache-Control': 'no-cache',
+        });
+        res.write(
+          geminiChunkLine({
+            candidates: [{ content: { parts: [{ text: 'Partial Gemini streaming text...' }] } }],
+          })
+        );
+        const timer = setTimeout(() => {
+          if (!res.writableEnded) {
+            res.write(
+              geminiChunkLine({
+                candidates: [{ content: { parts: [{ text: ' should not finish.' }] }, finishReason: 'STOP' }],
+              })
+            );
+            res.end();
+          }
+        }, 15_000);
+        stopGateRelease = () => clearTimeout(timer);
+        res.on('close', () => {
+          clearTimeout(timer);
+          if (!res.writableEnded) markAborted();
+        });
+      },
+    },
+  ];
+
+  const titleQueue: TitleTurnConfig[] = [
+    { title: 'Luna Auto Topic' },
+    { title: 'Truncated Recovery Topic' },
+    { title: 'Stale Delayed Title', delayMs: 900 },
+  ];
+
+  const upstream = await startDualFakeUpstream({ lunaQueue, geminiQueue, titleQueue });
+  const appServer = await startBunElysiaServer(upstream.lunaBaseUrl, upstream.origin);
   const session = `luma-e2e-${process.pid}-${Date.now()}`;
 
   t.after(async () => {
+    stopGateRelease?.();
     try {
       await runPlaywrightCli(session, ['close']);
     } catch {
@@ -253,95 +503,291 @@ test('browser E2E: control success stream and interrupted stream with single-req
     await upstream.close();
   });
 
+  // Verify unknown /api/* returns 404 JSON directly from live Elysia 2 server before opening Chromium
+  const api404 = await fetch(`${appServer.origin}/api/unknown-e2e-check`);
+  assert.equal(api404.status, 404);
+  const api404Json = (await api404.json()) as { error?: string };
+  assert.match(api404Json.error ?? '', /not found/i);
+
   await runPlaywrightCli(session, ['open', '--browser=chromium', appServer.origin]);
   await runPlaywrightCli(session, ['resize', '1440', '900']);
 
-  // 1. Control success path
+  // 1. Luna without search + independent Activity panel + Gemini with search/citations + desktop panel & mobile drawer
   await runPlaywrightCli(session, [
     'run-code',
     `async (page) => {
-      await page.getByRole('button', { name: /New chat/i }).first().click();
+      // Start fresh persistent chat with Luna
+      await page.getByRole('button', { name: 'New chat', exact: true }).click();
       const input = page.getByRole('textbox', { name: 'Message input' });
-      await input.fill('Synthetic control prompt');
+      await input.fill('First question for Luna');
       await input.press('Enter');
 
-      const article = page.locator('main article').last();
-      await article.getByText('Synthetic control answer complete.').waitFor({ state: 'visible', timeout: 15000 });
-      await page.getByRole('button', { name: 'Copy response' }).last().waitFor({ state: 'visible', timeout: 10000 });
+      const firstArticle = page.locator('main article').nth(0);
+      await firstArticle.getByText('Luna direct answer without web search.').waitFor({ state: 'visible', timeout: 15000 });
+      await firstArticle.getByRole('button', { name: 'Copy response' }).waitFor({ state: 'visible', timeout: 10000 });
 
-      const alertCount = await page.locator('main [role="alert"]').count();
-      if (alertCount !== 0) {
-        throw new Error('Expected 0 alert elements on successful stream, found ' + alertCount);
+      // Keyboard toggle Activity #1 open and keep it open
+      const firstToggle = firstArticle.locator('button[aria-controls^="activity-panel-"]');
+      await firstToggle.focus();
+      await firstToggle.press('Enter');
+      const expandedFirst = await firstToggle.getAttribute('aria-expanded');
+      if (expandedFirst !== 'true') throw new Error('Expected Activity 1 to expand via keyboard');
+
+      const firstPanelText = await firstArticle.locator('[role="region"][aria-label="Answer activity timeline"]').innerText();
+      if (/searching|web search|researching/i.test(firstPanelText)) {
+        throw new Error('Must not invent search steps when provider returned none: ' + firstPanelText);
+      }
+      if (/PRIVATE_LUNA_REASONING_SHOULD_NOT_RENDER|Reasoning notes/i.test(await firstArticle.innerText())) {
+        throw new Error('Private reasoning trace leaked into UI');
+      }
+
+      // Switch model to Gemini in same thread
+      await page.getByRole('button', { name: /Model luna/i }).click();
+      await page.getByRole('menuitemradio', { name: /Gemini/i }).click();
+
+      await input.fill('Second question for Gemini with sources');
+      await input.press('Enter');
+
+      const secondArticle = page.locator('main article').nth(1);
+      await secondArticle.getByText(/Gemini answer with grounded citations/).waitFor({ state: 'visible', timeout: 15000 });
+      await secondArticle.getByRole('button', { name: 'Copy response' }).waitFor({ state: 'visible', timeout: 10000 });
+
+      // Activity 1 must still be expanded independently, Activity 2 starts collapsed
+      if ((await firstToggle.getAttribute('aria-expanded')) !== 'true') {
+        throw new Error('Activity 1 was auto-collapsed when Activity 2 streamed');
+      }
+      const secondToggle = secondArticle.locator('button[aria-controls^="activity-panel-"]');
+      if ((await secondToggle.getAttribute('aria-expanded')) !== 'false') {
+        throw new Error('Activity 2 should start collapsed independently of Activity 1');
+      }
+
+      // Expand Activity 2 AFTER completion and verify provider queries & zero private thoughts
+      await secondToggle.click();
+      const secondPanelText = await secondArticle.locator('[role="region"][aria-label="Answer activity timeline"]').innerText();
+      if (!secondPanelText.includes('elysia 2 bun streaming') || !secondPanelText.includes('perplexity citations ux')) {
+        throw new Error('Expected provider queries in Activity 2 timeline: ' + secondPanelText);
+      }
+      const pageBody = await page.locator('body').innerText();
+      if (pageBody.includes('PRIVATE_GEMINI_THOUGHT_MUST_NOT_LEAK') || pageBody.includes('Reasoning notes')) {
+        throw new Error('Private Gemini thought leaked to DOM');
+      }
+
+      // Desktop inline citation [1] -> right <aside aria-label="Sources">
+      await secondArticle.getByRole('button', { name: 'Source 1' }).click();
+      const desktopAside = page.locator('aside[aria-label="Sources"]');
+      await desktopAside.waitFor({ state: 'visible', timeout: 5000 });
+      const highlighted = desktopAside.locator('li[data-source-id="ref-1"][aria-current="true"]');
+      await highlighted.waitFor({ state: 'visible', timeout: 5000 });
+      await desktopAside.getByRole('button', { name: 'Close sources panel' }).click();
+      await desktopAside.waitFor({ state: 'hidden', timeout: 5000 });
+
+      // Mobile viewport citation [2] -> accessible dialog drawer
+      await page.keyboard.press('Control+b');
+      await page.keyboard.press('Control+b');
+      await page.setViewportSize({ width: 390, height: 844 });
+      await secondArticle.getByRole('button', { name: 'Source 2' }).click();
+      const mobileDrawer = page.getByRole('dialog', { name: 'Sources' });
+      await mobileDrawer.waitFor({ state: 'visible', timeout: 5000 });
+      await mobileDrawer.locator('li[data-source-id="ref-2"][aria-current="true"]').waitFor({ state: 'visible', timeout: 5000 });
+      await page.keyboard.press('Escape');
+      await mobileDrawer.waitFor({ state: 'hidden', timeout: 5000 });
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.keyboard.press('Control+b');
+    }`,
+  ]);
+
+  assert.equal(
+    upstream.getTitleCalls().length,
+    1,
+    'Persistent 2-turn conversation should call /api/chat/title only once on turn 1'
+  );
+
+  // 2. Verify sidebar auto-renamed thread 1, then test Gemini Stop mid-stream + upstream abort
+  await runPlaywrightCli(session, [
+    'run-code',
+    `async (page) => {
+      await page.getByRole('button', { name: 'Luna Auto Topic', exact: true }).waitFor({ state: 'visible', timeout: 10000 });
+
+      const input = page.getByRole('textbox', { name: 'Message input' });
+      await input.fill('Slow Gemini stream to stop');
+      await input.press('Enter');
+
+      const thirdArticle = page.locator('main article').nth(2);
+      await thirdArticle.getByText('Partial Gemini streaming text...').waitFor({ state: 'visible', timeout: 15000 });
+      await page.getByRole('button', { name: 'Stop generating' }).click();
+
+      const stoppedStatus = thirdArticle.getByRole('status');
+      await stoppedStatus.waitFor({ state: 'visible', timeout: 10000 });
+      if (!(await stoppedStatus.innerText()).includes('Response stopped')) {
+        throw new Error('Expected Response stopped status');
+      }
+
+      // Expand stopped activity timeline: active step must be stopped, never done
+      const toggle = thirdArticle.locator('button[aria-controls^="activity-panel-"]');
+      await toggle.click();
+      const stoppedSteps = await thirdArticle.locator('[data-step-status="stopped"]').count();
+      if (stoppedSteps === 0) {
+        throw new Error('Expected at least one step with data-step-status="stopped"');
       }
     }`,
   ]);
 
-  assert.equal(upstream.getChatCalls().length, 1, 'Control path should send exactly 1 upstream chat call');
-  assert.equal(upstream.getChatCalls()[0].model, 'luna');
-  assert.equal(upstream.getChatCalls()[0].userPrompt, 'Synthetic control prompt');
+  await new Promise((r) => setTimeout(r, 120));
+  assert.ok(
+    upstream.getAbortedTurns().includes('gemini-stop-abort'),
+    'Stopping Gemini stream must abort the upstream connection'
+  );
 
-  // 2a. Interrupted stream: partial text stays visible, status is interrupted (not complete), Retry available
+  // 3. Truncated SSE terminal frame (missing \n\n) + HTTP 500 error + single-request Retry (switch back to Luna)
+  const callsBeforeTruncated = upstream.getChatCalls().length;
   await runPlaywrightCli(session, [
     'run-code',
     `async (page) => {
-      await page.getByRole('button', { name: /New chat/i }).first().click();
+      await page.getByRole('button', { name: 'New chat', exact: true }).click();
+      await page.getByRole('button', { name: /Model Gemini/i }).click();
+      await page.getByRole('menuitemradio', { name: /^luna/i }).click();
+
+      // Intercept ONE request to simulate a truncated final SSE frame missing double-newline
+      await page.route('**/api/chat/stream', async (route) => {
+        await route.fulfill({
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+          body: 'data: {"activity":{"id":"step-write","kind":"write","label":"Writing answer","status":"running"}}\\n\\ndata: {"delta":"Partial before truncated done."}\\n\\ndata: {"done":true}',
+        });
+      });
+
       const input = page.getByRole('textbox', { name: 'Message input' });
-      await input.fill('Synthetic interrupt prompt');
+      await input.fill('Truncated SSE prompt');
       await input.press('Enter');
 
       const article = page.locator('main article').last();
       const alert = article.getByRole('alert');
       await alert.waitFor({ state: 'visible', timeout: 15000 });
-
       const articleText = await article.innerText();
-      if (!articleText.includes('Partial synthetic chunk before disconnect.')) {
-        throw new Error('Partial text was lost after interruption: ' + articleText);
+      if (!articleText.includes('Partial before truncated done.')) {
+        throw new Error('Partial text lost on truncated SSE frame');
       }
       if (!articleText.includes('Response interrupted (partial answer above)')) {
-        throw new Error('Expected interrupted heading, got: ' + articleText);
+        throw new Error('Expected interrupted message on truncated SSE frame');
       }
 
-      const copyCount = await article.getByRole('button', { name: 'Copy response' }).count();
-      if (copyCount !== 0) {
-        throw new Error('Completed action bar should not be rendered on interrupted response');
+      // Active step must be interrupted, NOT done
+      await article.locator('button[aria-controls^="activity-panel-"]').click();
+      if ((await article.locator('[data-step-status="interrupted"]').count()) === 0) {
+        throw new Error('Expected interrupted step status on truncated SSE frame');
       }
 
-      const retryBtn = alert.getByRole('button', { name: /Try again/i });
-      await retryBtn.waitFor({ state: 'visible', timeout: 5000 });
+      await page.unroute('**/api/chat/stream');
+      await alert.getByRole('button', { name: /Try again/i }).click();
+      await article.getByText('Recovered cleanly after truncated frame.').waitFor({ state: 'visible', timeout: 15000 });
+      await article.getByRole('button', { name: 'Copy response' }).waitFor({ state: 'visible', timeout: 10000 });
     }`,
   ]);
+  assert.equal(
+    upstream.getChatCalls().length - callsBeforeTruncated,
+    1,
+    'Retry after truncated SSE frame must send exact 1 upstream request'
+  );
 
-  const callsBeforeRetry = upstream.getChatCalls().length;
-  assert.equal(callsBeforeRetry, 2, 'Interrupted turn should have sent exactly 1 new upstream chat call');
-
-  // 2b. Click Retry: sends ONLY ONE new request and renders the full recovered answer cleanly
+  // Also test upstream 500 error -> single-request Retry recovery
+  const callsBeforeError = upstream.getChatCalls().length;
   await runPlaywrightCli(session, [
     'run-code',
     `async (page) => {
+      const input = page.getByRole('textbox', { name: 'Message input' });
+      await input.fill('Error recovery prompt');
+      await input.press('Enter');
+
       const article = page.locator('main article').last();
-      const retryBtn = article.getByRole('alert').getByRole('button', { name: /Try again/i });
-      await retryBtn.click();
+      const alert = article.getByRole('alert');
+      await alert.waitFor({ state: 'visible', timeout: 15000 });
+      await alert.getByRole('button', { name: /Try again/i }).click();
 
-      await article.getByText('Recovered synthetic answer after retry.').waitFor({ state: 'visible', timeout: 15000 });
+      await article.getByText('Recovered after HTTP 500 error.').waitFor({ state: 'visible', timeout: 15000 });
       await article.getByRole('button', { name: 'Copy response' }).waitFor({ state: 'visible', timeout: 10000 });
+    }`,
+  ]);
+  assert.equal(
+    upstream.getChatCalls().length - callsBeforeError,
+    2,
+    'HTTP 500 failure + single Retry must equal 2 total upstream requests (1 failed + 1 retry)'
+  );
 
-      const remainingAlerts = await page.locator('main [role="alert"]').count();
-      if (remainingAlerts !== 0) {
-        throw new Error('Expected interrupted alert to clear after retry, found ' + remainingAlerts);
+  // 4. Manual rename race guard, Temporary chat guard, and Settings toggle OFF + privacy disclosure
+  await runPlaywrightCli(session, [
+    'run-code',
+    `async (page) => {
+      await page.getByRole('button', { name: 'New chat', exact: true }).click();
+      const input = page.getByRole('textbox', { name: 'Message input' });
+      await input.fill('Manual rename race prompt');
+      await input.press('Enter');
+
+      const article = page.locator('main article').last();
+      await article.getByText('Reply for manual rename test.').waitFor({ state: 'visible', timeout: 15000 });
+
+      // Immediately rename thread in sidebar while delayed title response is still in flight (650ms delay)
+      const threadRow = page.locator('aside section[aria-label="Chats"] li', { hasText: 'Manual rename race prompt' }).first();
+      await threadRow.hover();
+      await threadRow.getByRole('button', { name: /Rename Manual rename race prompt/i }).click();
+      const renameInput = page.locator('aside section[aria-label="Chats"] input[type="text"]').first();
+      await renameInput.fill('My Custom Manual Title');
+      await renameInput.press('Enter');
+
+      // Wait past the 900ms stale title response and verify manual title was NOT overwritten
+      await page.waitForTimeout(1100);
+      await page.getByRole('button', { name: 'My Custom Manual Title', exact: true }).waitFor({ state: 'visible', timeout: 5000 });
+      if ((await page.getByRole('button', { name: 'Stale Delayed Title', exact: true }).count()) !== 0) {
+        throw new Error('Delayed auto-title overwrote manual user title!');
       }
     }`,
   ]);
 
-  const callsAfterRetry = upstream.getChatCalls();
-  assert.equal(
-    callsAfterRetry.length - callsBeforeRetry,
-    1,
-    'Clicking Retry must send exactly 1 new upstream chat request'
-  );
-  assert.equal(callsAfterRetry[2].userPrompt, 'Synthetic interrupt prompt');
-  assert.equal(queue.length, 0, 'All scripted upstream turns should have been consumed cleanly');
+  const titleCountBeforeTempAndDisable = upstream.getTitleCalls().length;
+  assert.equal(titleCountBeforeTempAndDisable, 3, 'Expected exactly 3 title calls so far (1 per persistent thread)');
 
-  // Verify zero browser console errors during the E2E flow
+  await runPlaywrightCli(session, [
+    'run-code',
+    `async (page) => {
+      // Temporary chat: must NOT trigger /api/chat/title
+      await page.getByRole('button', { name: 'Temporary chat' }).click();
+      await page.getByText(/Temporary chat · Not saved to sidebar history/).waitFor({ state: 'visible', timeout: 5000 });
+      const input = page.getByRole('textbox', { name: 'Message input' });
+      await input.fill('Temporary prompt');
+      await input.press('Enter');
+      await page.locator('main article').last().getByText('Temporary reply.').waitFor({ state: 'visible', timeout: 15000 });
+      await page.locator('main article').last().getByRole('button', { name: 'Copy response' }).waitFor({ state: 'visible', timeout: 10000 });
+
+      // Open Settings -> verify disclosure & switch off Automatic chat titles
+      await page.getByRole('button', { name: 'Open workspace settings', exact: true }).click();
+      await page.getByText(/conversation excerpt to the selected provider/i).waitFor({ state: 'visible', timeout: 5000 });
+      const titleSwitch = page.getByRole('switch', { name: /Automatic chat titles/i });
+      if ((await titleSwitch.getAttribute('aria-checked')) !== 'true') {
+        throw new Error('Expected Automatic chat titles switch to default ON');
+      }
+      await titleSwitch.click();
+      if ((await titleSwitch.getAttribute('aria-checked')) !== 'false') {
+        throw new Error('Expected Automatic chat titles switch to toggle OFF');
+      }
+
+      await page.getByRole('button', { name: 'Back to chat' }).click();
+      await page.getByRole('button', { name: 'New chat', exact: true }).click();
+      const chatInput = page.getByRole('textbox', { name: 'Message input' });
+      await chatInput.fill('Auto title disabled prompt');
+      await chatInput.press('Enter');
+      await page.locator('main article').last().getByText('Reply when auto-title disabled.').waitFor({ state: 'visible', timeout: 15000 });
+      await page.locator('main article').last().getByRole('button', { name: 'Copy response' }).waitFor({ state: 'visible', timeout: 10000 });
+    }`,
+  ]);
+
+  assert.equal(
+    upstream.getTitleCalls().length,
+    titleCountBeforeTempAndDisable,
+    'Temporary chat and disabled auto-titles must trigger 0 additional /api/chat/title requests'
+  );
+  assert.equal(lunaQueue.length, 0, 'All scripted Luna turns should be consumed cleanly');
+  assert.equal(geminiQueue.length, 0, 'All scripted Gemini turns should be consumed cleanly');
+
+  // Verify zero browser console errors
   const consoleOutput = await runPlaywrightCli(session, ['console', 'error']);
   assert.match(consoleOutput, /Errors: 0/, `Unexpected browser console errors:\n${consoleOutput}`);
 });

@@ -14,6 +14,14 @@ import type {
   VisualArtifact,
 } from '../types/chat';
 
+export class StreamInterruptedError extends Error {
+  readonly streamStatus = 'interrupted' as const;
+  constructor(message = 'Response was interrupted before completion. Please try again.') {
+    super(message);
+    this.name = 'StreamInterruptedError';
+  }
+}
+
 interface StreamChatParams {
   messages: ChatMessage[];
   model?: ChatModelId;
@@ -192,34 +200,44 @@ export async function streamChatCompletion({
     }
   };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
+  try {
+    while (true) {
+      if (signal?.aborted) {
+        await reader.cancel().catch(() => {});
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
 
-    const events = buffer.split(/\r?\n\r?\n/);
-    buffer = events.pop() ?? '';
+      const events = buffer.split(/\r?\n\r?\n/);
+      buffer = events.pop() ?? '';
 
-    for (const rawEvent of events) {
-      processRawEvent(rawEvent);
-    }
-  }
-
-  buffer += decoder.decode();
-  if (buffer.trim()) {
-    for (const rawEvent of buffer.split(/\r?\n\r?\n/)) {
-      try {
+      for (const rawEvent of events) {
         processRawEvent(rawEvent);
-      } catch (err) {
-        if (!(err instanceof SyntaxError)) {
-          throw err;
-        }
       }
     }
+
+    buffer += decoder.decode();
+    // Only process events that ended cleanly with an SSE frame boundary (\r?\n\r?\n).
+    // Any remaining unframed tail (e.g. truncated `data: {"done":true}` without `\n\n`) must be rejected.
+    if (buffer.includes('\n\n') || buffer.includes('\r\n\r\n')) {
+      const completeEvents = buffer.split(/\r?\n\r?\n/);
+      completeEvents.pop();
+      for (const rawEvent of completeEvents) {
+        processRawEvent(rawEvent);
+      }
+    }
+  } catch (err) {
+    if ((err instanceof DOMException && err.name === 'AbortError') || signal?.aborted) {
+      await reader.cancel().catch(() => {});
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    throw err;
   }
 
   if (!completed) {
-    throw new Error('Response was interrupted before completion. Please try again.');
+    throw new StreamInterruptedError('Response was interrupted before completion. Please try again.');
   }
 
   return fullText;
@@ -228,11 +246,13 @@ export async function streamChatCompletion({
 export async function generateConversationTitle(params: {
   messages: Array<{ role: 'user' | 'assistant'; content: string }>;
   model?: ChatModelId;
+  signal?: AbortSignal;
 }): Promise<string | null> {
   try {
     const response = await fetch('/api/chat/title', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal: params.signal,
       body: JSON.stringify({
         model: params.model ?? 'luna',
         messages: params.messages,

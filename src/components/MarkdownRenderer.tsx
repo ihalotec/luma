@@ -1,7 +1,9 @@
-import { useState } from 'react';
+import { Children, cloneElement, isValidElement, useMemo, useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Check, Code2, Copy, Maximize2, WrapText, X } from 'lucide-react';
+import type { SearchReference } from '../types/chat';
+import { splitCitationTokens } from '../utils/chatLogic';
 import {
   parseRichVisualSpec,
   RICH_BLOCK_LANGUAGES,
@@ -11,6 +13,8 @@ import {
 interface MarkdownRendererProps {
   content: string;
   className?: string;
+  references?: SearchReference[];
+  onSelectCitation?: (ref: SearchReference, index: number) => void;
 }
 
 function isSafeHref(href?: string): boolean {
@@ -22,6 +26,59 @@ function isSafeHref(href?: string): boolean {
     trimmed.startsWith('mailto:') ||
     trimmed.startsWith('#')
   );
+}
+
+function renderWithCitations(
+  children: ReactNode,
+  refByIndex: Map<number, SearchReference>,
+  validIndices: ReadonlySet<number>,
+  onSelectCitation?: (ref: SearchReference, index: number) => void
+): ReactNode {
+  if (!onSelectCitation || validIndices.size === 0) return children;
+
+  return Children.map(children, (child, childIdx) => {
+    if (typeof child === 'string') {
+      const tokens = splitCitationTokens(child, validIndices);
+      if (tokens.length === 1 && tokens[0].type === 'text') {
+        return child;
+      }
+      return tokens.map((tok, tokIdx) => {
+        if (tok.type === 'text') {
+          return tok.value;
+        }
+        const ref = refByIndex.get(tok.index);
+        if (!ref) return `[${tok.index}]`;
+        return (
+          <button
+            key={`cit-${childIdx}-${tokIdx}-${tok.index}`}
+            type="button"
+            onClick={() => onSelectCitation(ref, tok.index)}
+            aria-label={`Source ${tok.index}: ${ref.title}`}
+            title={`${ref.title} (${ref.domain})`}
+            className="mx-0.5 inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-md border border-teal-700/25 bg-teal-50 px-1 align-baseline font-mono text-[10.5px] font-semibold leading-none text-teal-800 tabular-nums transition-colors hover:border-teal-700 hover:bg-teal-100 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-teal-700 dark:border-teal-400/30 dark:bg-teal-950/60 dark:text-teal-300 dark:hover:border-teal-400 dark:hover:bg-teal-900/60"
+          >
+            {tok.index}
+          </button>
+        );
+      });
+    }
+
+    if (isValidElement<{ children?: ReactNode }>(child)) {
+      // Never transform inside links or inline code
+      if (child.type === 'a' || child.type === 'code' || child.type === 'pre') {
+        return child;
+      }
+      if (child.props && 'children' in child.props && child.props.children !== undefined) {
+        return cloneElement(
+          child,
+          undefined,
+          renderWithCitations(child.props.children, refByIndex, validIndices, onSelectCitation)
+        );
+      }
+    }
+
+    return child;
+  });
 }
 
 function CodeBlock({ language, code }: { language: string; code: string }) {
@@ -146,12 +203,55 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
   );
 }
 
-export function MarkdownRenderer({ content, className = '' }: MarkdownRendererProps) {
+export function MarkdownRenderer({
+  content,
+  className = '',
+  references = [],
+  onSelectCitation,
+}: MarkdownRendererProps) {
+  const { refByIndex, validIndices } = useMemo(() => {
+    const map = new Map<number, SearchReference>();
+    for (const ref of references) {
+      map.set(ref.index, ref);
+    }
+    return { refByIndex: map, validIndices: new Set(map.keys()) };
+  }, [references]);
+
+  const withCitations = (children: ReactNode) =>
+    renderWithCitations(children, refByIndex, validIndices, onSelectCitation);
+
   return (
     <div className={`luma-prose ${className}`}>
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{
+          p({ children }) {
+            return <p>{withCitations(children)}</p>;
+          },
+          li({ children }) {
+            return <li>{withCitations(children)}</li>;
+          },
+          td({ children }) {
+            return <td>{withCitations(children)}</td>;
+          },
+          th({ children }) {
+            return <th>{withCitations(children)}</th>;
+          },
+          blockquote({ children }) {
+            return <blockquote>{withCitations(children)}</blockquote>;
+          },
+          h1({ children }) {
+            return <h1>{withCitations(children)}</h1>;
+          },
+          h2({ children }) {
+            return <h2>{withCitations(children)}</h2>;
+          },
+          h3({ children }) {
+            return <h3>{withCitations(children)}</h3>;
+          },
+          h4({ children }) {
+            return <h4>{withCitations(children)}</h4>;
+          },
           a({ href, children }) {
             if (!isSafeHref(href)) {
               return <span className="underline">{children}</span>;

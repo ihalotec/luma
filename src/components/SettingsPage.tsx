@@ -197,6 +197,43 @@ export function SettingsPage({
                       ))}
                     </div>
                   </div>
+
+                  {/* Automatic chat titles + privacy notice */}
+                  <div className="flex flex-col gap-3 py-5 sm:flex-row sm:items-start sm:justify-between">
+                    <div className="min-w-0 pr-4">
+                      <p
+                        id="auto-generate-titles-label"
+                        className="text-sm font-medium text-neutral-900 dark:text-neutral-100"
+                      >
+                        Automatic chat titles
+                      </p>
+                      <p className="mt-0.5 text-xs leading-relaxed text-neutral-500 dark:text-neutral-400">
+                        When enabled, AI title generation may send a short conversation excerpt to
+                        the selected provider once per new chat. Turn off to keep titles local-only
+                        using your first prompt; manually renamed chats are never overwritten.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={settings.autoGenerateTitles}
+                      aria-labelledby="auto-generate-titles-label"
+                      onClick={() =>
+                        onUpdateSettings({ autoGenerateTitles: !settings.autoGenerateTitles })
+                      }
+                      className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 ${
+                        settings.autoGenerateTitles
+                          ? 'border-teal-700 bg-teal-700 dark:border-teal-500 dark:bg-teal-500'
+                          : 'border-neutral-300 bg-neutral-200 dark:border-neutral-700 dark:bg-neutral-700'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
+                          settings.autoGenerateTitles ? 'translate-x-6' : 'translate-x-1'
+                        }`}
+                      />
+                    </button>
+                  </div>
                 </div>
               </section>
             )}
