@@ -18,7 +18,6 @@ const ALLOWED_MIME_TYPES = new Set([
   'image/jpeg',
   'image/webp',
   'image/gif',
-  'application/pdf',
   'text/plain',
   'text/markdown',
   'text/csv',
@@ -287,7 +286,21 @@ interface OpenAiMessage {
   content: string | OpenAiContentPart[];
 }
 
+function usesPdfAttachment(msg: IncomingMessage): boolean {
+  return Array.isArray(msg?.attachments) && msg.attachments.some(
+    (attachment) =>
+      (typeof attachment?.mimeType === 'string' && attachment.mimeType.trim().toLowerCase() === 'application/pdf') ||
+      (typeof attachment?.name === 'string' && /\.pdf$/i.test(attachment.name.trim()))
+  );
+}
+
+const PDF_NOT_SUPPORTED =
+  'PDF attachments cannot be read by the configured chat provider. Remove the PDF and attach its text as TXT or Markdown, or start a new chat without it.';
+
 function buildOpenAiContent(msg: IncomingMessage): string | OpenAiContentPart[] {
+  if (usesPdfAttachment(msg)) {
+    throw Object.assign(new Error(PDF_NOT_SUPPORTED), { statusCode: 415 });
+  }
   const parts: OpenAiContentPart[] = [];
   let hasImage = false;
 
@@ -310,11 +323,6 @@ function buildOpenAiContent(msg: IncomingMessage): string | OpenAiContentPart[] 
             image_url: {
               url: `data:${mime};base64,${att.base64Data}`,
             },
-          });
-        } else if (mime === 'application/pdf') {
-          parts.push({
-            type: 'text',
-            text: `[Attached PDF: ${String(att.name || 'document.pdf').slice(0, 120)}]`,
           });
         }
       }
@@ -554,6 +562,10 @@ export function createApp() {
     }
 
     const recentMessages = (messages as IncomingMessage[]).slice(-24);
+    if (recentMessages.some(usesPdfAttachment)) {
+      res.status(415).json({ error: PDF_NOT_SUPPORTED });
+      return;
+    }
     const openAiMessages: OpenAiMessage[] = [
       {
         role: 'system',
@@ -726,18 +738,25 @@ export function createApp() {
       const reader = upstream.body.getReader();
       const decoder = new TextDecoder();
       let sseBuffer = '';
+      let sawDoneMarker = false;
+      let finishReason: string | undefined;
 
       const processSseLine = (rawLine: string) => {
         const line = rawLine.trim();
         if (!line.startsWith('data:')) return;
         const dataStr = line.slice(5).trim();
-        if (!dataStr || dataStr === '[DONE]') return;
+        if (dataStr === '[DONE]') {
+          sawDoneMarker = true;
+          return;
+        }
+        if (!dataStr) return;
 
         try {
           const parsed = JSON.parse(dataStr) as {
             error?: { message?: string } | string;
             choices?: Array<{
               text?: string;
+              finish_reason?: string | null;
               message?: {
                 content?: string | null;
                 reasoning_content?: string | null;
@@ -765,6 +784,7 @@ export function createApp() {
           }
 
           const choice = parsed.choices?.[0];
+          if (typeof choice?.finish_reason === 'string') finishReason = choice.finish_reason;
           const delta = choice?.delta;
           const reasoningChunk =
             delta?.reasoning_content ||
@@ -861,7 +881,12 @@ export function createApp() {
       emitThinkingDoneIfNeeded();
 
       if (!res.writableEnded) {
-        res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
+        const completed =
+          finishReason === 'stop' || (finishReason === undefined && sawDoneMarker);
+        const terminal = completed
+          ? { done: true }
+          : { error: 'Response was interrupted before completion. Please try again.' };
+        res.write(`data: ${JSON.stringify(terminal)}\n\n`);
         res.end();
       }
     } catch (err) {
