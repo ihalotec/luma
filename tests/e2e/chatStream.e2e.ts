@@ -476,7 +476,7 @@ test('browser E2E on Elysia 2 + Bun: Activity & Sources, citations/mobile drawer
                 content: {
                   parts: [
                     {
-                      text: 'Note [1] in plain prose stays unclickable. Elysia 2 serves **native Bun streams**. Accessible drawers keep mobile sources readable.\n\nRepeated claim should not gain a chip.\n\nRepeated claim should not gain a chip.',
+                      text: 'Note [1] in plain prose stays unclickable. Elysia 2 serves **native Bun streams**. Accessible drawers keep mobile sources readable.\n\nRepeated claim should not gain a chip.\n\nRepeated claim should not gain a chip.\n\n- Nested parent claim has no inline chip.\n  - Child detail.\n\nNested parent claim has no inline chip.\n\n##### Lower heading claim has no inline chip.\n\n###### Another lower heading claim has no inline chip.\n\nLower heading claim has no inline chip.\n\nAnother lower heading claim has no inline chip.',
                     },
                   ],
                 },
@@ -492,6 +492,18 @@ test('browser E2E on Elysia 2 + Bun: Activity & Sources, citations/mobile drawer
                     },
                     {
                       segment: { text: 'Repeated claim should not gain a chip.' },
+                      groundingChunkIndices: [0],
+                    },
+                    {
+                      segment: { text: 'Nested parent claim has no inline chip.' },
+                      groundingChunkIndices: [0],
+                    },
+                    {
+                      segment: { text: 'Lower heading claim has no inline chip.' },
+                      groundingChunkIndices: [0],
+                    },
+                    {
+                      segment: { text: 'Another lower heading claim has no inline chip.' },
                       groundingChunkIndices: [0],
                     },
                   ],
@@ -634,6 +646,14 @@ test('browser E2E on Elysia 2 + Bun: Activity & Sources, citations/mobile drawer
 
       if ((await geminiArticle.getByText('Repeated claim should not gain a chip.', { exact: true }).count()) !== 2) {
         throw new Error('Both ambiguous claim locations must retain text and remain uncited');
+      }
+
+      for (const selector of ['li', 'h5', 'h6']) {
+        const context = geminiArticle.locator('.luma-prose ' + selector).filter({ hasText: /claim has no inline chip/ }).first();
+        await context.waitFor({ state: 'visible' });
+        if (await context.locator('button[data-source-id]').count()) {
+          throw new Error('Ambiguous claim incorrectly gained a chip in ' + selector);
+        }
       }
 
       // Activity 1 must still be expanded independently, Gemini Activity starts collapsed
