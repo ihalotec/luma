@@ -40,21 +40,34 @@ type MarkdownTreeNode = {
   children?: MarkdownTreeNode[];
 };
 
-const CITATION_BLOCKS = new Set(['p', 'li', 'td', 'th', 'blockquote', 'h1', 'h2', 'h3', 'h4']);
+const CITATION_BLOCKS = new Set(['p', 'li', 'td', 'th', 'blockquote', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
 
-function collectLeafMarkdownBlocks(tree: MarkdownTreeNode): Array<{ block: MarkdownTreeNode; text: string }> {
-  const blocks: Array<{ block: MarkdownTreeNode; text: string }> = [];
-  const visit = (node: MarkdownTreeNode): { text: string; hasBlock: boolean } => {
-    if (node.type === 'text') return { text: node.value ?? '', hasBlock: false };
-    const children = node.children?.map(visit) ?? [];
-    const text = children.map((child) => child.text).join('');
-    const hasDescendantBlock = children.some((child) => child.hasBlock);
-    const isBlock = node.type === 'element' && CITATION_BLOCKS.has(node.tagName ?? '');
-    if (isBlock && !hasDescendantBlock) blocks.push({ block: node, text });
-    return { text, hasBlock: isBlock || hasDescendantBlock };
+function collectMarkdownClaimRuns(tree: MarkdownTreeNode): Array<{ block: MarkdownTreeNode; text: string }> {
+  const runs: Array<{ block: MarkdownTreeNode; text: string }> = [];
+  const visit = (node: MarkdownTreeNode, owner?: { textRuns: string[]; hasNested: boolean }): void => {
+    if (node.type === 'text') {
+      if (owner) owner.textRuns[owner.textRuns.length - 1] += node.value ?? '';
+      return;
+    }
+    if (node.type === 'element' && CITATION_BLOCKS.has(node.tagName ?? '')) {
+      if (owner) {
+        owner.hasNested = true;
+        owner.textRuns.push('');
+      }
+      const scope = { textRuns: [''], hasNested: false };
+      node.children?.forEach((child) => visit(child, scope));
+      for (const text of scope.textRuns) {
+        if (!text.trim()) continue;
+        // Count a wrapper's own prose for ambiguity without inserting a chip into a
+        // mixed parent/descendant React tree. Each run still counts as a location.
+        runs.push({ block: scope.hasNested ? { type: 'nonInsertableRun' } : node, text });
+      }
+      return;
+    }
+    node.children?.forEach((child) => visit(child, owner));
   };
   visit(tree);
-  return blocks;
+  return runs;
 }
 
 function flattenReactText(node: ReactNode): string {
@@ -307,7 +320,7 @@ export function MarkdownRenderer({
   let supportsByBlock = new Map<MarkdownTreeNode, CitationSupport[]>();
   const indexClaims = () => (tree: MarkdownTreeNode) => {
     if (citationSupports.length && references.length && onSelectCitation) {
-      supportsByBlock = collectUnambiguousClaimSupports(collectLeafMarkdownBlocks(tree), citationSupports);
+      supportsByBlock = collectUnambiguousClaimSupports(collectMarkdownClaimRuns(tree), citationSupports);
     }
   };
   const withCitations = (children: ReactNode, node?: MarkdownTreeNode) =>
@@ -345,6 +358,12 @@ export function MarkdownRenderer({
           },
           h4({ children, node }) {
             return <h4>{withCitations(children, node)}</h4>;
+          },
+          h5({ children, node }) {
+            return <h5>{withCitations(children, node)}</h5>;
+          },
+          h6({ children, node }) {
+            return <h6>{withCitations(children, node)}</h6>;
           },
           a({ href, children }) {
             if (!isSafeHref(href)) {
