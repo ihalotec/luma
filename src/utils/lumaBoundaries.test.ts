@@ -1144,7 +1144,8 @@ test('Gemini streamed source slots append across events and never infer an unrel
         groundingMetadata: { groundingSupports: [
           { segment: { partIndex: 1, endIndex: Buffer.byteLength(uniqueOrdinal) }, groundingChunkIndices: [3] },
           { segment: { partIndex: 1, text: uniqueOrdinal }, groundingChunkIndices: [3] },
-          { segment: { text: metadataOnly }, groundingChunkIndices: [3] },
+          // Slot 4 is a duplicate of A; its address must still independently resolve.
+          { segment: { text: metadataOnly }, groundingChunkIndices: [4] },
           { segment: { text: repeated }, groundingChunkIndices: [0] },
         ] },
         finishReason: 'STOP',
@@ -1171,13 +1172,14 @@ test('Gemini streamed source slots append across events and never infer an unrel
       citationSupports?: CitationSupport[];
       done?: boolean;
     });
-  const refs = frames.findLast((frame) => frame.references)?.references ?? [];
-  const supports = frames.findLast((frame) => frame.citationSupports)?.citationSupports ?? [];
+  const latestFirst = [...frames].reverse();
+  const refs = latestFirst.find((frame) => frame.references)?.references ?? [];
+  const supports = latestFirst.find((frame) => frame.citationSupports)?.citationSupports ?? [];
   assert.equal(frames.at(-1)?.done, true);
   assert.deepEqual(refs.map((ref) => ref.url), [sourceA.web.uri, sourceB.web.uri]);
   assert.deepEqual(supports.map((support) => [support.text, support.sourceIds]), [
     [alpha, [refs[0].id]],
     [beta, [refs[1].id]],
-    [metadataOnly, [refs[1].id]],
+    [metadataOnly, [refs[0].id]],
   ]);
 });
