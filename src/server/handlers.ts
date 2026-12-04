@@ -85,70 +85,38 @@ type GroundedSegment = {
 };
 
 interface PendingGeminiSupport {
-  eventIndex: number;
-  segment: GroundedSegment | undefined;
-  refs: ReferenceItem[];
+  proposed: string;
+  indices: number[];
 }
 
-function verifyPublicClaim(
-  pending: PendingGeminiSupport,
-  answer: string,
-  publicPartsByEvent: Map<number, Map<number, string>>,
-  thoughtPartsByEvent: Map<number, Set<number>>,
-  publicPartEventsByIndex: Map<number, Array<{ eventIndex: number; text: string }>>,
-  thoughtPartIndices: Set<number>
+function uniquePublicSubstring(text: string, claim: string): string | undefined {
+  if (!claim) return undefined;
+  const offset = text.indexOf(claim);
+  return offset >= 0 && offset === text.lastIndexOf(claim)
+    ? text.slice(offset, offset + claim.length)
+    : undefined;
+}
+
+function stagePublicClaim(
+  segment: GroundedSegment | undefined,
+  eventPublicParts: ReadonlyMap<number, string>
 ): string | undefined {
-  const { eventIndex, segment } = pending;
   if (!segment) return undefined;
 
   const { partIndex, startIndex, endIndex } = segment;
   const suppliedText = typeof segment.text === 'string' ? segment.text.trim() : '';
-  const hasOffsets = startIndex !== undefined || endIndex !== undefined;
+  if (partIndex !== undefined && (!Number.isSafeInteger(partIndex) || partIndex < 0)) return undefined;
 
-  if (partIndex !== undefined && (!Number.isInteger(partIndex) || partIndex < 0)) {
-    return undefined;
-  }
-
-  const eventPublicParts = publicPartsByEvent.get(eventIndex);
-  const eventThoughtParts = thoughtPartsByEvent.get(eventIndex);
-
-  if (hasOffsets) {
+  if (startIndex !== undefined || endIndex !== undefined) {
     const start = startIndex ?? 0;
-    if (
-      endIndex === undefined ||
-      !Number.isInteger(start) ||
-      !Number.isInteger(endIndex) ||
-      start < 0 ||
-      endIndex <= start
-    ) {
-      return undefined;
-    }
-
-    // Gemini protobuf omits partIndex=0 by default; offsets always bind to an event-local part
-    // (or a uniquely addressed single-event part when metadata arrives in a separate event).
-    const targetPartIndex = partIndex ?? 0;
-    if (eventThoughtParts?.has(targetPartIndex)) {
-      return undefined;
-    }
-
-    let publicText = eventPublicParts?.get(targetPartIndex);
-    if (publicText === undefined) {
-      if (thoughtPartIndices.has(targetPartIndex)) {
-        return undefined;
-      }
-      const partEvents = publicPartEventsByIndex.get(targetPartIndex);
-      if (!partEvents || partEvents.length !== 1) {
-        return undefined;
-      }
-      publicText = partEvents[0].text;
-    }
-
-    const bytes = Buffer.from(publicText, 'utf8');
+    const partText = eventPublicParts.get(partIndex ?? 0);
+    // A matching ordinal in another Content event does not identify this Part.
+    if (!partText || endIndex === undefined || !Number.isSafeInteger(start) ||
+        !Number.isSafeInteger(endIndex) || start < 0 || endIndex <= start) return undefined;
+    const bytes = Buffer.from(partText, 'utf8');
     if (endIndex > bytes.length) return undefined;
     try {
-      const claim = new TextDecoder('utf-8', { fatal: true })
-        .decode(bytes.subarray(start, endIndex))
-        .trim();
+      const claim = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(start, endIndex)).trim();
       return claim && (!suppliedText || claim === suppliedText) ? claim : undefined;
     } catch {
       return undefined;
@@ -156,23 +124,11 @@ function verifyPublicClaim(
   }
 
   if (!suppliedText) return undefined;
-
-  if (partIndex !== undefined) {
-    if (eventThoughtParts?.has(partIndex)) return undefined;
-    let publicText = eventPublicParts?.get(partIndex);
-    if (publicText === undefined) {
-      if (thoughtPartIndices.has(partIndex)) return undefined;
-      const partEvents = publicPartEventsByIndex.get(partIndex);
-      if (!partEvents || partEvents.length !== 1) return undefined;
-      publicText = partEvents[0].text;
-    }
-    const offset = publicText.indexOf(suppliedText);
-    return offset < 0 ? undefined : publicText.slice(offset, offset + suppliedText.length);
-  }
-
-  if (!answer) return undefined;
-  const offset = answer.indexOf(suppliedText);
-  return offset < 0 ? undefined : answer.slice(offset, offset + suppliedText.length);
+  // Unaddressed text-only metadata can arrive separately, but must be found exactly once
+  // in the completed public answer before serialization.
+  return partIndex === undefined
+    ? suppliedText
+    : uniquePublicSubstring(eventPublicParts.get(partIndex) ?? '', suppliedText);
 }
 
 export type PreparedChatStream =
@@ -351,12 +307,7 @@ export function prepareChatStream(
         const thinkingLevel = resolveGeminiThinkingLevel(reasoningMode);
         const seenQueries = new Set<string>();
         const supportsByKey = new Map<string, CitationSupportPayload>();
-        const publicPartsByEvent = new Map<number, Map<number, string>>();
-        const thoughtPartsByEvent = new Map<number, Set<number>>();
-        const publicPartEventsByIndex = new Map<number, Array<{ eventIndex: number; text: string }>>();
-        const thoughtPartIndices = new Set<number>();
         const pendingSupports: PendingGeminiSupport[] = [];
-        let streamEventIndex = 0;
         let accumulatedAnswerText = '';
         let supportCounter = 0;
         let prepareFinished = false;
@@ -487,22 +438,13 @@ export function prepareChatStream(
             const normalizedReason = normalizeGeminiFinishReason(candidate?.finishReason);
             if (normalizedReason) finishReason = normalizedReason;
 
-            const currentEventIndex = streamEventIndex;
-            streamEventIndex += 1;
             const eventPublicParts = new Map<number, string>();
-            const eventThoughtParts = new Set<number>();
-            publicPartsByEvent.set(currentEventIndex, eventPublicParts);
-            thoughtPartsByEvent.set(currentEventIndex, eventThoughtParts);
 
             // Process answer/thought parts first so UTF-8 segment offsets match this event's public parts
             const parts = candidate?.content?.parts;
             if (Array.isArray(parts) && parts.length > 0) {
               for (let partIndex = 0; partIndex < parts.length; partIndex += 1) {
                 const part = parts[partIndex];
-                if (part?.thought) {
-                  eventThoughtParts.add(partIndex);
-                  thoughtPartIndices.add(partIndex);
-                }
                 if (!part?.text) continue;
                 if (part.thought) {
                   // Only emit safe status activity; never forward raw reasoning prose to client
@@ -521,9 +463,6 @@ export function prepareChatStream(
                   markGeminiWritingStarted();
                   accumulatedAnswerText += part.text;
                   eventPublicParts.set(partIndex, part.text);
-                  const list = publicPartEventsByIndex.get(partIndex) ?? [];
-                  list.push({ eventIndex: currentEventIndex, text: part.text });
-                  publicPartEventsByIndex.set(partIndex, list);
                   if (!emitter.isClosed()) {
                     emitter.send({ delta: part.text });
                   }
@@ -533,10 +472,6 @@ export function prepareChatStream(
               emitGeminiThinkingDone();
               markGeminiWritingStarted();
               accumulatedAnswerText += chunk.text;
-              eventPublicParts.set(0, chunk.text);
-              const list = publicPartEventsByIndex.get(0) ?? [];
-              list.push({ eventIndex: currentEventIndex, text: chunk.text });
-              publicPartEventsByIndex.set(0, list);
               if (!emitter.isClosed()) {
                 emitter.send({ delta: chunk.text });
               }
@@ -560,7 +495,9 @@ export function prepareChatStream(
                   const added = gc?.web?.uri
                     ? addSafeReference(gc.web.uri, gc.web.title)
                     : null;
-                  chunkRefsByIndex[chunkIdx] = added ? added.ref : null;
+                  // Gemini streams only newly discovered chunks; indices address the whole stream.
+                  // Preserve rejected and duplicate slots independently of the rendered URL list.
+                  chunkRefsByIndex.push(added?.ref ?? null);
                   if (added?.isNew) {
                     addedRefs = true;
                   }
@@ -607,23 +544,12 @@ export function prepareChatStream(
                   if (!Array.isArray(gs?.groundingChunkIndices) || gs.groundingChunkIndices.length === 0) {
                     continue;
                   }
-                  const mappedRefs: ReferenceItem[] = [];
-                  const seenSourceIds = new Set<string>();
-                  for (const chunkIdx of gs.groundingChunkIndices) {
-                    if (typeof chunkIdx !== 'number') continue;
-                    const resolvedRef = chunkRefsByIndex[chunkIdx];
-                    if (resolvedRef && !seenSourceIds.has(resolvedRef.id)) {
-                      seenSourceIds.add(resolvedRef.id);
-                      mappedRefs.push(resolvedRef);
-                    }
-                  }
-                  if (mappedRefs.length === 0) continue;
-
-                  pendingSupports.push({
-                    eventIndex: currentEventIndex,
-                    segment: gs.segment,
-                    refs: mappedRefs,
-                  });
+                  const proposed = stagePublicClaim(gs.segment, eventPublicParts);
+                  if (!proposed) continue;
+                  const indices = [...new Set(gs.groundingChunkIndices.filter(
+                    (index) => Number.isSafeInteger(index) && index >= 0
+                  ))];
+                  if (indices.length > 0) pendingSupports.push({ proposed, indices });
                 }
               }
             }
@@ -663,20 +589,14 @@ export function prepareChatStream(
             }
             // Validate grounding supports only on STOP completion against verified event-local/public spans.
             // Unprovable spans fall back to the Sources list without creating inline citations.
-            for (const pending of pendingSupports) {
-              const claimText = verifyPublicClaim(
-                pending,
-                accumulatedAnswerText,
-                publicPartsByEvent,
-                thoughtPartsByEvent,
-                publicPartEventsByIndex,
-                thoughtPartIndices
-              );
+            for (const { proposed, indices } of pendingSupports) {
+              const claimText = uniquePublicSubstring(accumulatedAnswerText, proposed);
               if (!claimText) continue;
-              const { segment, refs } = pending;
-              const key = JSON.stringify([segment?.partIndex, segment?.startIndex, segment?.endIndex, claimText]);
-              const existing = supportsByKey.get(key);
-              supportsByKey.set(key, {
+              const refs = indices.map((index) => chunkRefsByIndex[index])
+                .filter((ref): ref is ReferenceItem => ref != null);
+              if (refs.length === 0) continue;
+              const existing = supportsByKey.get(claimText);
+              supportsByKey.set(claimText, {
                 id: existing?.id ?? `sup-${++supportCounter}`,
                 text: claimText,
                 sourceIds: Array.from(new Set([...(existing?.sourceIds ?? []), ...refs.map((r) => r.id)])),

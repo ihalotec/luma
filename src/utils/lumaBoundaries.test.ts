@@ -767,10 +767,6 @@ test('Gemini groundingSupports merges duplicate chunk URLs and slices UTF-8 byte
                   segment: { text: seg1 },
                   groundingChunkIndices: [0, 2],
                 },
-                {
-                  segment: { startIndex: start2, endIndex: end2, partIndex: 0 },
-                  groundingChunkIndices: [1],
-                },
                 { segment: { text: 'SYNTHETIC_UNPUBLISHED_METADATA' }, groundingChunkIndices: [0] },
                 { segment: { partIndex: 1, text: seg1 }, groundingChunkIndices: [0] },
                 { segment: { partIndex: 42, text: seg1 }, groundingChunkIndices: [1] },
@@ -788,6 +784,16 @@ test('Gemini groundingSupports merges duplicate chunk URLs and slices UTF-8 byte
               parts: [
                 { text: answerText },
                 { text: 'SYNTHETIC_THOUGHT_ONLY', thought: true },
+              ],
+            },
+            groundingMetadata: {
+              groundingSupports: [
+                {
+                  segment: { startIndex: start2, endIndex: end2, partIndex: 0 },
+                  groundingChunkIndices: [1],
+                },
+                // A source-text match cannot convert the thought part into public provenance.
+                { segment: { partIndex: 1, text: seg1 }, groundingChunkIndices: [1] },
               ],
             },
             finishReason: 'STOP',
@@ -1100,4 +1106,80 @@ test('citation supports require one whole visible claim in the answer', () => {
   assert.equal(index('Reusable claim.', 'Reusable claim.').size, 0);
   assert.equal(index('Reusable claim. Reusable\nclaim.').size, 0);
   assert.equal(index('NonReusable claim.').size, 0);
+});
+
+
+test('Gemini streamed source slots append across events and never infer an unrelated delayed part', async (t) => {
+  const alpha = 'Café source alpha.';
+  const beta = 'Source beta has its own claim.';
+  const uniqueOrdinal = 'Unrelated public text at parts[1].';
+  const metadataOnly = 'A public cue appears once.';
+  const repeated = 'Repeat this cue.';
+  const sourceA = { web: { uri: 'https://alpha.example.com/a', title: 'Source A' } };
+  const sourceB = { web: { uri: 'https://beta.example.com/b', title: 'Source B' } };
+
+  const app = createApp({
+    geminiApiKey: 'synthetic-gemini-key',
+    geminiStreamOverride: async function* () {
+      yield { candidates: [{
+        content: { parts: [{ text: alpha + ' ' }, { text: uniqueOrdinal + ' ' }] },
+        groundingMetadata: {
+          groundingChunks: [sourceA, {}, { web: { uri: 'not-a-url' } }],
+          groundingSupports: [
+            { segment: { partIndex: 0, endIndex: Buffer.byteLength(alpha) }, groundingChunkIndices: [0] },
+          ],
+        },
+      }] };
+      yield { candidates: [{
+        content: { parts: [{ text: beta + ' ' + metadataOnly + ' ' + repeated + ' ' + repeated }] },
+        groundingMetadata: {
+          groundingChunks: [sourceB, sourceA],
+          groundingSupports: [
+            { segment: { partIndex: 0, endIndex: Buffer.byteLength(beta) }, groundingChunkIndices: [3] },
+            { segment: { text: alpha }, groundingChunkIndices: [0, 1, 2, 4] },
+          ],
+        },
+      }] };
+      yield { candidates: [{
+        groundingMetadata: { groundingSupports: [
+          { segment: { partIndex: 1, endIndex: Buffer.byteLength(uniqueOrdinal) }, groundingChunkIndices: [3] },
+          { segment: { partIndex: 1, text: uniqueOrdinal }, groundingChunkIndices: [3] },
+          // Slot 4 is a duplicate of A; its address must still independently resolve.
+          { segment: { text: metadataOnly }, groundingChunkIndices: [4] },
+          { segment: { text: repeated }, groundingChunkIndices: [0] },
+        ] },
+        finishReason: 'STOP',
+      }] };
+    },
+  });
+
+  const server = app.listen(0, '127.0.0.1');
+  t.after(() => new Promise<void>((resolve, reject) =>
+    server.close((error) => (error ? reject(error) : resolve()))
+  ));
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const response = await fetch('http://127.0.0.1:' + address.port + '/api/chat/stream', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: 'gemini', messages: [{ role: 'user', content: 'compare sources' }] }),
+  });
+  assert.equal(response.status, 200);
+  const frames = (await response.text()).split('\n\n').filter((line) => line.startsWith('data: '))
+    .map((line) => JSON.parse(line.slice(6)) as {
+      references?: SearchReference[];
+      citationSupports?: CitationSupport[];
+      done?: boolean;
+    });
+  const latestFirst = [...frames].reverse();
+  const refs = latestFirst.find((frame) => frame.references)?.references ?? [];
+  const supports = latestFirst.find((frame) => frame.citationSupports)?.citationSupports ?? [];
+  assert.equal(frames.at(-1)?.done, true);
+  assert.deepEqual(refs.map((ref) => ref.url), [sourceA.web.uri, sourceB.web.uri]);
+  assert.deepEqual(supports.map((support) => [support.text, support.sourceIds]), [
+    [alpha, [refs[0].id]],
+    [beta, [refs[1].id]],
+    [metadataOnly, [refs[0].id]],
+  ]);
 });
