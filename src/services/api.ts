@@ -88,6 +88,7 @@ export async function streamChatCompletion({
   const decoder = new TextDecoder();
   let buffer = '';
   let fullText = '';
+  let completed = false;
 
   const processRawEvent = (rawEvent: string) => {
     const line = rawEvent
@@ -110,6 +111,7 @@ export async function streamChatCompletion({
     if (parsed.error) {
       throw new Error(parsed.error);
     }
+    if (parsed.done === true) completed = true;
     if (parsed.thoughtDelta) {
       onThoughtDelta?.(parsed.thoughtDelta);
     }
@@ -141,13 +143,9 @@ export async function streamChatCompletion({
     }
   }
 
-  buffer += decoder.decode();
-  if (buffer.trim()) {
-    for (const rawEvent of buffer.split(/\r?\n\r?\n/)) {
-      processRawEvent(rawEvent);
-    }
+  if (!completed) {
+    throw new Error('Response was interrupted before completion. Please try again.');
   }
-
   return fullText;
 }
 
