@@ -755,7 +755,6 @@ test('Gemini groundingSupports merges duplicate chunk URLs and slices UTF-8 byte
       yield {
         candidates: [
           {
-            content: { parts: [{ text: answerText }] },
             groundingMetadata: {
               webSearchQueries: ['café latency'],
               groundingChunks: [
@@ -772,12 +771,19 @@ test('Gemini groundingSupports merges duplicate chunk URLs and slices UTF-8 byte
                   segment: { startIndex: start2, endIndex: end2, partIndex: 0 },
                   groundingChunkIndices: [1],
                 },
+                { segment: { text: 'SYNTHETIC_UNPUBLISHED_METADATA' }, groundingChunkIndices: [0] },
+                { segment: { partIndex: 1, text: seg1 }, groundingChunkIndices: [0] },
+                { segment: { partIndex: 42, text: seg1 }, groundingChunkIndices: [1] },
+                { segment: { partIndex: 42, startIndex: start2, endIndex: end2 }, groundingChunkIndices: [0] },
+                { segment: { startIndex: 1, endIndex: 3, text: seg1 }, groundingChunkIndices: [1] },
               ],
             },
-            finishReason: 'STOP',
           },
         ],
       };
+      yield { candidates: [{ content: { parts: [
+        { text: answerText }, { text: 'SYNTHETIC_THOUGHT_ONLY', thought: true },
+      ] }, finishReason: 'STOP' }] };
     },
   });
 
@@ -799,6 +805,7 @@ test('Gemini groundingSupports merges duplicate chunk URLs and slices UTF-8 byte
     body: JSON.stringify({ model: 'gemini', messages: [{ role: 'user', content: 'compare' }] }),
   });
   const body = await res.text();
+  assert.doesNotMatch(body, /SYNTHETIC_(?:UNPUBLISHED_METADATA|THOUGHT_ONLY)/);
   const frames = body
     .split('\n\n')
     .filter((f) => f.startsWith('data: '))
