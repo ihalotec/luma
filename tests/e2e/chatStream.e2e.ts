@@ -327,6 +327,40 @@ test('browser E2E: control success stream and interrupted stream with single-req
   assert.equal(callsAfterRetry[2].userPrompt, 'Synthetic interrupt prompt');
   assert.equal(queue.length, 0, 'All scripted upstream turns should have been consumed cleanly');
 
+  // Exercise the browser→app response contract separately from the fake upstream.
+  // The real server always frames its terminal event; intercept this response only.
+  await runPlaywrightCli(session, [
+    'run-code',
+    `async (page) => {
+      const chunk = 'data: {"delta":"Partial browser fixture."}\\n\\n';
+      const incomplete = 'data: {"done":true}';
+      await page.route('**/api/chat/stream', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/event-stream; charset=utf-8',
+          body: chunk + incomplete,
+        });
+      }, { times: 1 });
+
+      await page.getByRole('button', { name: /New chat/i }).first().click();
+      const input = page.getByRole('textbox', { name: 'Message input' });
+      await input.fill('Synthetic incomplete completion frame');
+      await input.press('Enter');
+
+      const article = page.locator('main article').last();
+      const alert = article.getByRole('alert');
+      await alert.getByText('Response interrupted (partial answer above)').waitFor({
+        state: 'visible', timeout: 15000,
+      });
+      await article.getByText('Partial browser fixture.').waitFor({ state: 'visible' });
+      await alert.getByRole('button', { name: /Try again/i }).waitFor({ state: 'visible' });
+      if (await article.getByRole('button', { name: 'Copy response' }).count()) {
+        throw new Error('Unframed terminal data must not display complete-response controls');
+      }
+    }`,
+  ]);
+  assert.equal(upstream.getChatCalls().length, 3, 'Intercepted browser test must not call upstream');
+
   // Verify zero browser console errors during the E2E flow
   const consoleOutput = await runPlaywrightCli(session, ['console', 'error']);
   assert.match(consoleOutput, /Errors: 0/, `Unexpected browser console errors:\n${consoleOutput}`);
