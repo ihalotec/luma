@@ -115,12 +115,12 @@ function sanitizeLoadedThreads(rawThreads: unknown[]): ChatThread[] {
             if (copy.role === 'assistant' && copy.streamStatus === 'streaming') {
               copy.streamStatus = 'interrupted';
               copy.error = 'Response was interrupted before completion. Please try again.';
-              copy.activitySteps = finalizeActivitySteps(copy.activitySteps ?? [], 'interrupted');
+              copy.activitySteps = finalizeActivitySteps(Array.isArray(copy.activitySteps) ? copy.activitySteps : [], 'interrupted');
             }
             // Never retain metadata text absent from the saved public answer.
             copy.citationSupports = copy.streamStatus === 'done' && Array.isArray(copy.citationSupports)
               ? copy.citationSupports.filter((support) => typeof support?.text === 'string' &&
-                  support.text.trim() && copy.content?.includes(support.text))
+                  support.text.trim() && typeof copy.content === 'string' && copy.content.includes(support.text))
               : undefined;
             return copy;
           })
