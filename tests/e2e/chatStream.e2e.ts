@@ -476,7 +476,7 @@ test('browser E2E on Elysia 2 + Bun: Activity & Sources, citations/mobile drawer
                 content: {
                   parts: [
                     {
-                      text: 'Note [1] in plain prose stays unclickable. Elysia 2 serves **native Bun streams**. Accessible drawers keep mobile sources readable.\n\nRepeated claim should not gain a chip.\n\nRepeated claim should not gain a chip.\n\n- Nested parent claim has no inline chip.\n  - Child detail.\n\nNested parent claim has no inline chip.\n\n##### Lower heading claim has no inline chip.\n\n###### Another lower heading claim has no inline chip.\n\nLower heading claim has no inline chip.\n\nAnother lower heading claim has no inline chip.',
+                      text: 'Note [1] in plain prose stays unclickable. **Elysia 2 serves native Bun streams.** Accessible drawers keep mobile sources readable.\n\nRepeated claim should not gain a chip.\n\nRepeated claim should not gain a chip.\n\n- Nested parent claim has no inline chip.\n  - Child detail.\n\nNested parent claim has no inline chip.\n\n##### Lower heading claim has no inline chip.\n\n###### Another lower heading claim has no inline chip.\n\nLower heading claim has no inline chip.\n\nAnother lower heading claim has no inline chip.',
                     },
                   ],
                 },
@@ -485,6 +485,10 @@ test('browser E2E on Elysia 2 + Bun: Activity & Sources, citations/mobile drawer
                     {
                       segment: { text: 'Elysia 2 serves native Bun streams.' },
                       groundingChunkIndices: [0, 2],
+                    },
+                    {
+                      segment: { text: 'SYNTHETIC_UNPUBLISHED_GROUNDING' },
+                      groundingChunkIndices: [1],
                     },
                     {
                       segment: { text: 'Accessible drawers keep mobile sources readable.' },
@@ -682,6 +686,7 @@ test('browser E2E on Elysia 2 + Bun: Activity & Sources, citations/mobile drawer
       }
       const storedHistory = await page.evaluate(() => window.localStorage.getItem('luma_workspace_threads_v2') || '');
       if (
+        storedHistory.includes('SYNTHETIC_UNPUBLISHED_GROUNDING') ||
         storedHistory.includes('PRIVATE_GEMINI_THOUGHT_MUST_NOT_LEAK') ||
         storedHistory.includes('PRIVATE_LUNA_SPLIT_REASONING') ||
         storedHistory.includes('PRIVATE_LUNA_REASONING_FIELD') ||
