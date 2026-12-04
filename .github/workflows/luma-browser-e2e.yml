@@ -1,0 +1,39 @@
+name: Luma browser E2E (streaming draft)
+
+on:
+  pull_request:
+    branches:
+      - fix/dot-luma-attachment-stream-contract
+    types: [opened, reopened, synchronize]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: luma-stream-e2e-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  browser:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/dot-luma-browser-e2e'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Check out draft merge result
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install dependencies and pinned Playwright CLI
+        # There is no package-lock.json in this branch yet.
+        run: npm install --no-audit --no-fund --no-save --package-lock=false @playwright/cli@0.1.21
+      - name: Install matching Chromium
+        run: ./node_modules/.bin/playwright-cli install-browser chromium
+      - name: Build
+        run: npm run build
+      - name: Run browser E2E against synthetic upstream
+        run: npm run test:e2e
