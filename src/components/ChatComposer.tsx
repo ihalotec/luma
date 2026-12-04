@@ -519,8 +519,101 @@ export function ChatComposer({
           </div>
         )}
 
+        {/* Active Tool / Plugin & Skills Removable Chips (AI Studio-style right inside the chat box) */}
+        {(toolMode !== 'chat' || activeSkills.length > 0) && (
+          <div
+            aria-label="Active tools and skills"
+            className={`flex flex-wrap items-center gap-1.5 px-3.5 ${
+              attachments.length > 0 ? 'pt-2.5' : 'pt-3'
+            }`}
+          >
+            {toolMode !== 'chat' && (
+              <div className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-teal-700/25 bg-teal-50/90 py-1 pr-1.5 pl-2.5 text-xs font-medium text-teal-800 dark:border-teal-400/25 dark:bg-teal-950/45 dark:text-teal-300">
+                <activeModeConfig.icon className="h-3.5 w-3.5 shrink-0" />
+                <span className="whitespace-nowrap">{activeModeConfig.label}</span>
+                {toolMode === 'slides' && (
+                  <select
+                    value={slideCount}
+                    onChange={(e) => onSlideCountChange(Number(e.target.value))}
+                    aria-label="Number of slides"
+                    className="rounded-md bg-white/80 px-1.5 py-0.5 text-[11px] font-medium text-teal-900 focus:outline-none dark:bg-teal-950/80 dark:text-teal-200"
+                  >
+                    <option value={5}>5 slides</option>
+                    <option value={6}>6 slides</option>
+                    <option value={8}>8 slides</option>
+                  </select>
+                )}
+                {toolMode === 'visual' && (
+                  <select
+                    value={visualAspectRatio}
+                    onChange={(e) =>
+                      onVisualAspectRatioChange(e.target.value as '1:1' | '4:3' | '16:9')
+                    }
+                    aria-label="Image aspect ratio"
+                    className="rounded-md bg-white/80 px-1.5 py-0.5 text-[11px] font-medium text-teal-900 focus:outline-none dark:bg-teal-950/80 dark:text-teal-200"
+                  >
+                    <option value="4:3">4:3</option>
+                    <option value="16:9">16:9</option>
+                    <option value="1:1">1:1</option>
+                  </select>
+                )}
+                <button
+                  type="button"
+                  onClick={() => onToolModeChange('chat')}
+                  aria-label={`Remove ${activeModeConfig.label}`}
+                  title={`Remove ${activeModeConfig.label}`}
+                  className="ml-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-teal-700 transition-colors hover:bg-teal-700/15 hover:text-teal-950 focus-visible:outline-2 focus-visible:outline-teal-700 dark:text-teal-300 dark:hover:bg-teal-400/20 dark:hover:text-white"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+            )}
+
+            {activeSkills.map((skill) => (
+              <div
+                key={skill.id}
+                className="inline-flex max-w-[220px] items-center gap-1 rounded-full border border-neutral-200/90 bg-neutral-50/90 py-1 pr-1.5 pl-2.5 text-xs font-medium text-neutral-700 dark:border-neutral-700 dark:bg-[#232323] dark:text-neutral-200"
+              >
+                {onOpenSkills ? (
+                  <button
+                    type="button"
+                    onClick={onOpenSkills}
+                    title={`${skill.name} — click to open Skills`}
+                    className="inline-flex min-w-0 items-center gap-1.5 text-left transition-colors hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-teal-700 dark:hover:text-white"
+                  >
+                    <Sparkles className="h-3 w-3 shrink-0 text-teal-700 dark:text-teal-400" />
+                    <span className="truncate">{skill.name}</span>
+                  </button>
+                ) : (
+                  <span className="inline-flex min-w-0 items-center gap-1.5">
+                    <Sparkles className="h-3 w-3 shrink-0 text-teal-700 dark:text-teal-400" />
+                    <span className="truncate">{skill.name}</span>
+                  </span>
+                )}
+                {onToggleSkill && (
+                  <button
+                    type="button"
+                    onClick={() => onToggleSkill(skill.id)}
+                    aria-label={`Remove skill ${skill.name}`}
+                    title={`Remove ${skill.name}`}
+                    className="ml-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-neutral-400 transition-colors hover:bg-neutral-200/80 hover:text-neutral-900 focus-visible:outline-2 focus-visible:outline-teal-700 dark:text-neutral-400 dark:hover:bg-neutral-700 dark:hover:text-white"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+
         {/* Textarea */}
-        <div className="px-4 pt-3.5 pb-1.5">
+        <div
+          className={`px-4 pb-1.5 ${
+            attachments.length > 0 || toolMode !== 'chat' || activeSkills.length > 0
+              ? 'pt-2.5'
+              : 'pt-3.5'
+          }`}
+        >
           <label htmlFor="chat-composer-input" className="sr-only">
             Message input
           </label>
@@ -650,32 +743,34 @@ export function ChatComposer({
                       </button>
                     )}
                   </div>
-                  {skills.slice(0, 4).map((skill) => (
-                    <button
-                      key={skill.id}
-                      type="button"
-                      role="menuitemcheckbox"
-                      aria-checked={skill.enabled}
-                      onClick={() => {
-                        onToggleSkill?.(skill.id);
-                      }}
-                      className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-xs font-medium text-neutral-800 transition-colors hover:bg-neutral-100 dark:text-neutral-100 dark:hover:bg-neutral-700/70"
-                    >
-                      <span className="flex min-w-0 items-center gap-2">
-                        <Sparkles
-                          className={`h-3.5 w-3.5 shrink-0 ${
-                            skill.enabled
-                              ? 'text-teal-700 dark:text-teal-400'
-                              : 'text-neutral-400'
-                          }`}
-                        />
-                        <span className="truncate">{skill.name}</span>
-                      </span>
-                      {skill.enabled && (
-                        <Check className="h-3.5 w-3.5 shrink-0 text-teal-700 dark:text-teal-400" />
-                      )}
-                    </button>
-                  ))}
+                  <div className="max-h-44 overflow-y-auto">
+                    {skills.map((skill) => (
+                      <button
+                        key={skill.id}
+                        type="button"
+                        role="menuitemcheckbox"
+                        aria-checked={skill.enabled}
+                        onClick={() => {
+                          onToggleSkill?.(skill.id);
+                        }}
+                        className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-xs font-medium text-neutral-800 transition-colors hover:bg-neutral-100 dark:text-neutral-100 dark:hover:bg-neutral-700/70"
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <Sparkles
+                            className={`h-3.5 w-3.5 shrink-0 ${
+                              skill.enabled
+                                ? 'text-teal-700 dark:text-teal-400'
+                                : 'text-neutral-400'
+                            }`}
+                          />
+                          <span className="truncate">{skill.name}</span>
+                        </span>
+                        {skill.enabled && (
+                          <Check className="h-3.5 w-3.5 shrink-0 text-teal-700 dark:text-teal-400" />
+                        )}
+                      </button>
+                    ))}
+                  </div>
                   {onOpenSkills && (
                     <button
                       type="button"
@@ -715,72 +810,6 @@ export function ChatComposer({
                 </div>
               )}
             </div>
-
-            {/* Active Tool Indicator (only shown when a creation tool is selected, dismissible back to Chat) */}
-            {toolMode !== 'chat' && (
-              <div className="inline-flex shrink-0 items-center gap-1 rounded-full bg-teal-50/90 py-1 pr-1.5 pl-2.5 text-xs font-medium text-teal-800 ring-1 ring-teal-700/20 dark:bg-teal-950/50 dark:text-teal-300 dark:ring-teal-400/25">
-                <activeModeConfig.icon className="h-3.5 w-3.5 shrink-0" />
-                <span className="whitespace-nowrap">{activeModeConfig.label}</span>
-                <button
-                  type="button"
-                  onClick={() => onToolModeChange('chat')}
-                  aria-label={`Exit ${activeModeConfig.label} mode`}
-                  title="Switch back to Chat"
-                  className="ml-0.5 rounded-full p-0.5 transition-colors hover:bg-teal-700/15 dark:hover:bg-teal-400/20"
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              </div>
-            )}
-
-            {/* Active Skills Button (quiet clickable status opening Skills Library) */}
-            {activeSkills.length > 0 && onOpenSkills && (
-              <button
-                type="button"
-                onClick={onOpenSkills}
-                aria-label={`Manage ${activeSkills.length} active ${activeSkills.length === 1 ? 'skill' : 'skills'}`}
-                title={activeSkills.map((s) => s.name).join(', ')}
-                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-neutral-200/90 bg-neutral-50/80 px-2 text-xs font-medium text-neutral-600 transition-colors hover:border-neutral-300 hover:text-neutral-950 dark:border-neutral-700 dark:bg-[#242424] dark:text-neutral-300 dark:hover:border-neutral-600 dark:hover:text-white"
-              >
-                <Sparkles className="h-3.5 w-3.5 text-teal-700 dark:text-teal-400" />
-                <span className="whitespace-nowrap">
-                  {activeSkills.length} {activeSkills.length === 1 ? 'skill' : 'skills'}
-                </span>
-              </button>
-            )}
-
-            {/* Contextual inline option for PPT or Image */}
-            {toolMode === 'slides' && (
-              <label className="inline-flex shrink-0 items-center text-xs text-neutral-500 dark:text-neutral-400">
-                <span className="sr-only">Slide count</span>
-                <select
-                  value={slideCount}
-                  onChange={(e) => onSlideCountChange(Number(e.target.value))}
-                  aria-label="Number of slides"
-                  className="rounded-lg border border-neutral-200 bg-neutral-50 px-1.5 py-1 text-xs font-medium text-neutral-700 focus:outline-none dark:border-neutral-600 dark:bg-[#212121] dark:text-neutral-200"
-                >
-                  <option value={5}>5 slides</option>
-                  <option value={6}>6 slides</option>
-                  <option value={8}>8 slides</option>
-                </select>
-              </label>
-            )}
-
-            {toolMode === 'visual' && (
-              <label className="inline-flex shrink-0 items-center text-xs text-neutral-500 dark:text-neutral-400">
-                <span className="sr-only">Image aspect ratio</span>
-                <select
-                  value={visualAspectRatio}
-                  onChange={(e) => onVisualAspectRatioChange(e.target.value as '1:1' | '4:3' | '16:9')}
-                  aria-label="Image aspect ratio"
-                  className="rounded-lg border border-neutral-200 bg-neutral-50 px-1.5 py-1 text-xs font-medium text-neutral-700 focus:outline-none dark:border-neutral-600 dark:bg-[#212121] dark:text-neutral-200"
-                >
-                  <option value="4:3">4:3</option>
-                  <option value="16:9">16:9</option>
-                  <option value="1:1">1:1</option>
-                </select>
-              </label>
-            )}
           </div>
 
           {/* Right side: Chatbox Model Picker + Mic + Send */}

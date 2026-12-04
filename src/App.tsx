@@ -558,7 +558,8 @@ export default function App() {
           );
           setActiveArtifactId(artifact.id);
         } else {
-          await streamChatCompletion({
+          let receivedThought = false;
+          const fullText = await streamChatCompletion({
             messages: history,
             reasoningMode: settings.reasoningMode,
             responseTone: settings.responseTone,
@@ -571,6 +572,7 @@ export default function App() {
             useWebSearch: true,
             signal: controller.signal,
             onThoughtDelta: (thoughtChunk) => {
+              receivedThought = true;
               updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
                 msgs.map((m) =>
                   m.id === assistantMsgId
@@ -610,6 +612,10 @@ export default function App() {
               );
             },
           });
+
+          if (!fullText.trim() && !receivedThought) {
+            throw new Error('No response was returned by Luna. Please try again.');
+          }
         }
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') {

@@ -89,51 +89,62 @@ export async function streamChatCompletion({
   let buffer = '';
   let fullText = '';
 
+  const processRawEvent = (rawEvent: string) => {
+    const line = rawEvent
+      .split(/\r?\n/)
+      .find((l) => l.startsWith('data:'));
+    if (!line) return;
+
+    const jsonText = line.slice(5).trim();
+    if (!jsonText) return;
+
+    const parsed = JSON.parse(jsonText) as {
+      delta?: string;
+      thoughtDelta?: string;
+      thinkingDurationMs?: number;
+      searchQueries?: string[];
+      references?: SearchReference[];
+      done?: boolean;
+      error?: string;
+    };
+    if (parsed.error) {
+      throw new Error(parsed.error);
+    }
+    if (parsed.thoughtDelta) {
+      onThoughtDelta?.(parsed.thoughtDelta);
+    }
+    if (typeof parsed.thinkingDurationMs === 'number') {
+      onThinkingDuration?.(parsed.thinkingDurationMs);
+    }
+    if (Array.isArray(parsed.searchQueries)) {
+      onSearchQueries?.(parsed.searchQueries);
+    }
+    if (Array.isArray(parsed.references)) {
+      onReferences?.(parsed.references);
+    }
+    if (parsed.delta) {
+      fullText += parsed.delta;
+      onDelta(parsed.delta);
+    }
+  };
+
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
 
-    const events = buffer.split('\n\n');
+    const events = buffer.split(/\r?\n\r?\n/);
     buffer = events.pop() ?? '';
 
     for (const rawEvent of events) {
-      const line = rawEvent
-        .split('\n')
-        .find((l) => l.startsWith('data: '));
-      if (!line) continue;
+      processRawEvent(rawEvent);
+    }
+  }
 
-      const jsonText = line.slice(6).trim();
-      if (!jsonText) continue;
-
-      const parsed = JSON.parse(jsonText) as {
-        delta?: string;
-        thoughtDelta?: string;
-        thinkingDurationMs?: number;
-        searchQueries?: string[];
-        references?: SearchReference[];
-        done?: boolean;
-        error?: string;
-      };
-      if (parsed.error) {
-        throw new Error(parsed.error);
-      }
-      if (parsed.thoughtDelta) {
-        onThoughtDelta?.(parsed.thoughtDelta);
-      }
-      if (typeof parsed.thinkingDurationMs === 'number') {
-        onThinkingDuration?.(parsed.thinkingDurationMs);
-      }
-      if (Array.isArray(parsed.searchQueries)) {
-        onSearchQueries?.(parsed.searchQueries);
-      }
-      if (Array.isArray(parsed.references)) {
-        onReferences?.(parsed.references);
-      }
-      if (parsed.delta) {
-        fullText += parsed.delta;
-        onDelta(parsed.delta);
-      }
+  buffer += decoder.decode();
+  if (buffer.trim()) {
+    for (const rawEvent of buffer.split(/\r?\n\r?\n/)) {
+      processRawEvent(rawEvent);
     }
   }
 

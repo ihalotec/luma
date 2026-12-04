@@ -77,6 +77,151 @@ function getLlmApiKey(): string {
   return apiKey;
 }
 
+let cachedModelInfo: {
+  baseUrl: string;
+  resolvedModel: string;
+  lunaCandidates: string[];
+  availableModels: string[];
+  fetchedAt: number;
+} | null = null;
+
+function rankLunaModels(ids: string[]): string[] {
+  const lunaOnly = Array.from(
+    new Set(ids.filter((id) => id.toLowerCase().includes(LOCKED_MODEL)))
+  );
+  if (lunaOnly.length === 0) return [LOCKED_MODEL];
+
+  const scoreModel = (id: string): number => {
+    const lower = id.toLowerCase();
+    if (lower === LOCKED_MODEL) return 0;
+    const hasSlash = lower.includes('/');
+    // Prefer unprefixed primary routes (gpt-6-luna, gpt-5.6-luna), then hs/, then codex/
+    let prefixRank = 30;
+    if (!hasSlash) prefixRank = 10;
+    else if (lower.startsWith('hs/')) prefixRank = 20;
+    else if (lower.startsWith('codex/')) prefixRank = 40;
+
+    // Prefer newer versions (6 > 5.6) and standard over -pro
+    const versionBonus = lower.includes('6') ? 0 : lower.includes('5.6') ? 2 : 4;
+    const variantBonus = lower.includes('pro') ? 1 : 0;
+    return prefixRank + versionBonus + variantBonus;
+  };
+
+  return lunaOnly.sort((a, b) => scoreModel(a) - scoreModel(b) || a.localeCompare(b));
+}
+
+async function fetchUpstreamModels(
+  baseUrl: string,
+  apiKey: string
+): Promise<{ resolvedModel: string; lunaCandidates: string[]; availableModels: string[] }> {
+  if (
+    cachedModelInfo &&
+    cachedModelInfo.baseUrl === baseUrl &&
+    Date.now() - cachedModelInfo.fetchedAt < 60_000
+  ) {
+    return {
+      resolvedModel: cachedModelInfo.resolvedModel,
+      lunaCandidates: cachedModelInfo.lunaCandidates,
+      availableModels: cachedModelInfo.availableModels,
+    };
+  }
+
+  try {
+    const res = await fetch(`${baseUrl}/models`, {
+      headers: { Authorization: `Bearer ${apiKey}` },
+    });
+    if (!res.ok) {
+      return {
+        resolvedModel: LOCKED_MODEL,
+        lunaCandidates: [LOCKED_MODEL],
+        availableModels: [],
+      };
+    }
+    const json = (await res.json()) as { data?: Array<{ id?: string }> };
+    const ids = Array.isArray(json.data)
+      ? json.data
+          .map((item) => (typeof item?.id === 'string' ? item.id.trim() : ''))
+          .filter(Boolean)
+      : [];
+
+    const lunaCandidates = rankLunaModels(ids);
+    const resolvedModel = lunaCandidates[0] || LOCKED_MODEL;
+    cachedModelInfo = {
+      baseUrl,
+      resolvedModel,
+      lunaCandidates,
+      availableModels: ids,
+      fetchedAt: Date.now(),
+    };
+    return { resolvedModel, lunaCandidates, availableModels: ids };
+  } catch {
+    return {
+      resolvedModel: LOCKED_MODEL,
+      lunaCandidates: [LOCKED_MODEL],
+      availableModels: [],
+    };
+  }
+}
+
+function promoteWorkingLunaModel(modelId: string) {
+  if (!cachedModelInfo) return;
+  const rest = cachedModelInfo.lunaCandidates.filter((m) => m !== modelId);
+  cachedModelInfo.resolvedModel = modelId;
+  cachedModelInfo.lunaCandidates = [modelId, ...rest];
+}
+
+async function fetchLunaCompletionWithFailover(params: {
+  baseUrl: string;
+  apiKey: string;
+  messages: OpenAiMessage[];
+  stream: boolean;
+  signal?: AbortSignal;
+}): Promise<Response> {
+  const { lunaCandidates } = await fetchUpstreamModels(params.baseUrl, params.apiKey);
+  let lastFailedResponse: Response | null = null;
+
+  for (let i = 0; i < lunaCandidates.length; i += 1) {
+    const modelId = lunaCandidates[i];
+    const response = await fetch(`${params.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: modelId,
+        messages: params.messages,
+        stream: params.stream,
+      }),
+      signal: params.signal,
+    });
+
+    if (response.ok) {
+      promoteWorkingLunaModel(modelId);
+      return response;
+    }
+
+    lastFailedResponse = response;
+    // Fail over across alternate Luna routes on rate-limit, unavailable model, or upstream 5xx
+    const retryable =
+      response.status === 429 ||
+      response.status === 404 ||
+      response.status === 400 ||
+      response.status >= 500;
+    if (!retryable || i === lunaCandidates.length - 1) {
+      return response;
+    }
+    // Consume failed response body so sockets are released cleanly before trying next Luna route
+    try {
+      await response.text();
+    } catch {
+      // Ignore drain error
+    }
+  }
+
+  return lastFailedResponse as Response;
+}
+
 function sanitizeGeneratedHtml(rawHtml: string): string {
   const trimmed = rawHtml.trim();
   const stripped = trimmed
@@ -291,17 +436,11 @@ async function callLunaJsonCompletion(
     { role: 'user', content: userContent },
   ];
 
-  const response = await fetch(`${baseUrl}/chat/completions`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model: LOCKED_MODEL,
-      messages,
-      stream: false,
-    }),
+  const response = await fetchLunaCompletionWithFailover({
+    baseUrl,
+    apiKey,
+    messages,
+    stream: false,
   });
 
   if (!response.ok) {
@@ -392,6 +531,19 @@ export function createApp() {
     });
   });
 
+  app.get('/api/models', async (_req, res) => {
+    try {
+      const apiKey = getLlmApiKey();
+      const baseUrl = getLlmBaseUrl();
+      cachedModelInfo = null;
+      const info = await fetchUpstreamModels(baseUrl, apiKey);
+      res.json(info);
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
   // Streaming chat endpoint — strictly routes through the OpenAI-compatible proxy using only `luna`
   app.post('/api/chat/stream', async (req, res) => {
     const { messages, responseTone, customInstructions, activeSkills } = req.body ?? {};
@@ -438,7 +590,10 @@ export function createApp() {
 
     const baseUrl = getLlmBaseUrl();
     const upstreamController = new AbortController();
-    req.on('close', () => {
+    // Use res.on('close') (not req.on('close')): in Node.js 18+, req emits 'close'
+    // as soon as express.json() finishes reading the POST body, which would immediately
+    // abort the upstream fetch before any response is streamed.
+    res.on('close', () => {
       if (!res.writableEnded) {
         upstreamController.abort();
       }
@@ -490,17 +645,11 @@ export function createApp() {
     };
 
     try {
-      const upstream = await fetch(`${baseUrl}/chat/completions`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model: LOCKED_MODEL,
-          messages: openAiMessages,
-          stream: true,
-        }),
+      const upstream = await fetchLunaCompletionWithFailover({
+        baseUrl,
+        apiKey,
+        messages: openAiMessages,
+        stream: true,
         signal: upstreamController.signal,
       });
 
@@ -578,6 +727,106 @@ export function createApp() {
       const decoder = new TextDecoder();
       let sseBuffer = '';
 
+      const processSseLine = (rawLine: string) => {
+        const line = rawLine.trim();
+        if (!line.startsWith('data:')) return;
+        const dataStr = line.slice(5).trim();
+        if (!dataStr || dataStr === '[DONE]') return;
+
+        try {
+          const parsed = JSON.parse(dataStr) as {
+            error?: { message?: string } | string;
+            choices?: Array<{
+              text?: string;
+              message?: {
+                content?: string | null;
+                reasoning_content?: string | null;
+                reasoning?: string | null;
+              };
+              delta?: {
+                content?: string | null;
+                reasoning_content?: string | null;
+                reasoning?: string | null;
+                thinking?: string | null;
+                annotations?: Array<{
+                  url_citation?: { url?: string; title?: string; content?: string };
+                }>;
+              };
+            }>;
+            citations?: string[];
+          };
+
+          if (parsed.error) {
+            const msg =
+              typeof parsed.error === 'string'
+                ? parsed.error
+                : parsed.error.message || 'Upstream streaming error.';
+            throw new Error(msg);
+          }
+
+          const choice = parsed.choices?.[0];
+          const delta = choice?.delta;
+          const reasoningChunk =
+            delta?.reasoning_content ||
+            delta?.reasoning ||
+            delta?.thinking ||
+            choice?.message?.reasoning_content ||
+            choice?.message?.reasoning ||
+            '';
+
+          if (reasoningChunk) {
+            if (thoughtStartMs === null) thoughtStartMs = Date.now();
+            res.write(`data: ${JSON.stringify({ thoughtDelta: reasoningChunk })}\n\n`);
+          }
+
+          const contentChunk =
+            typeof delta?.content === 'string'
+              ? delta.content
+              : typeof choice?.message?.content === 'string'
+                ? choice.message.content
+                : typeof choice?.text === 'string'
+                  ? choice.text
+                  : '';
+
+          if (contentChunk.length > 0) {
+            const { thought, answer } = splitter.push(contentChunk);
+            if (thought) {
+              if (thoughtStartMs === null) thoughtStartMs = Date.now();
+              res.write(`data: ${JSON.stringify({ thoughtDelta: thought })}\n\n`);
+            }
+            if (answer) {
+              emitThinkingDoneIfNeeded();
+              res.write(`data: ${JSON.stringify({ delta: answer })}\n\n`);
+            }
+          }
+
+          // Collect optional web citations/annotations if emitted by the proxy
+          let addedRef = false;
+          if (Array.isArray(parsed.citations)) {
+            for (const url of parsed.citations) {
+              if (addSafeReference(url)) addedRef = true;
+            }
+          }
+          if (Array.isArray(delta?.annotations)) {
+            for (const ann of delta.annotations) {
+              const cit = ann.url_citation;
+              if (cit?.url && addSafeReference(cit.url, cit.title, cit.content)) {
+                addedRef = true;
+              }
+            }
+          }
+          if (addedRef) {
+            res.write(`data: ${JSON.stringify({ references: Array.from(refByUrl.values()) })}\n\n`);
+          }
+        } catch (parseErr) {
+          if (parseErr instanceof SyntaxError) {
+            // Skip partial or malformed keep-alive frames
+            return;
+          }
+          throw parseErr;
+        }
+      };
+
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -588,69 +837,14 @@ export function createApp() {
         sseBuffer = lines.pop() ?? '';
 
         for (const rawLine of lines) {
-          const line = rawLine.trim();
-          if (!line.startsWith('data:')) continue;
-          const dataStr = line.slice(5).trim();
-          if (!dataStr || dataStr === '[DONE]') continue;
+          processSseLine(rawLine);
+        }
+      }
 
-          try {
-            const parsed = JSON.parse(dataStr) as {
-              choices?: Array<{
-                delta?: {
-                  content?: string | null;
-                  reasoning_content?: string | null;
-                  reasoning?: string | null;
-                  thinking?: string | null;
-                  annotations?: Array<{
-                    url_citation?: { url?: string; title?: string; content?: string };
-                  }>;
-                };
-              }>;
-              citations?: string[];
-            };
-
-            const delta = parsed.choices?.[0]?.delta;
-            const reasoningChunk =
-              delta?.reasoning_content || delta?.reasoning || delta?.thinking || '';
-
-            if (reasoningChunk) {
-              if (thoughtStartMs === null) thoughtStartMs = Date.now();
-              res.write(`data: ${JSON.stringify({ thoughtDelta: reasoningChunk })}\n\n`);
-            }
-
-            if (typeof delta?.content === 'string' && delta.content.length > 0) {
-              const { thought, answer } = splitter.push(delta.content);
-              if (thought) {
-                if (thoughtStartMs === null) thoughtStartMs = Date.now();
-                res.write(`data: ${JSON.stringify({ thoughtDelta: thought })}\n\n`);
-              }
-              if (answer) {
-                emitThinkingDoneIfNeeded();
-                res.write(`data: ${JSON.stringify({ delta: answer })}\n\n`);
-              }
-            }
-
-            // Collect optional web citations/annotations if emitted by the proxy
-            let addedRef = false;
-            if (Array.isArray(parsed.citations)) {
-              for (const url of parsed.citations) {
-                if (addSafeReference(url)) addedRef = true;
-              }
-            }
-            if (Array.isArray(delta?.annotations)) {
-              for (const ann of delta.annotations) {
-                const cit = ann.url_citation;
-                if (cit?.url && addSafeReference(cit.url, cit.title, cit.content)) {
-                  addedRef = true;
-                }
-              }
-            }
-            if (addedRef) {
-              res.write(`data: ${JSON.stringify({ references: Array.from(refByUrl.values()) })}\n\n`);
-            }
-          } catch {
-            // Skip partial or malformed keep-alive frames
-          }
+      sseBuffer += decoder.decode();
+      if (sseBuffer.trim() && !res.writableEnded) {
+        for (const rawLine of sseBuffer.split(/\r?\n/)) {
+          processSseLine(rawLine);
         }
       }
 
@@ -931,7 +1125,25 @@ async function startServer() {
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false },
+      server: { middlewareMode: true, hmr: false, ws: false },
+      plugins: [
+        {
+          name: 'disable-hmr-client-ws',
+          transform(code, id) {
+            if (
+              id.endsWith('/vite/dist/client/client.mjs') ||
+              id.endsWith('\\vite\\dist\\client\\client.mjs') ||
+              id === '/@vite/client'
+            ) {
+              return code.replace(
+                /transport\.connect\(createHMRHandler\(handleMessage\)\);?/g,
+                '/* HMR WebSocket disabled */'
+              );
+            }
+            return null;
+          },
+        },
+      ],
       appType: 'spa',
     });
     app.use(vite.middlewares);
