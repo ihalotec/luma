@@ -4,6 +4,7 @@ import remarkGfm from 'remark-gfm';
 import { Check, Code2, Copy, Maximize2, WrapText, X } from 'lucide-react';
 import type { CitationSupport, SearchReference } from '../types/chat';
 import {
+  collectUnambiguousClaimSupports,
   resolveClaimCitationInsertions,
   type ClaimCitationInsertion,
 } from '../utils/chatLogic';
@@ -30,6 +31,30 @@ function isSafeHref(href?: string): boolean {
     trimmed.startsWith('mailto:') ||
     trimmed.startsWith('#')
   );
+}
+
+type MarkdownTreeNode = {
+  type: string;
+  value?: string;
+  tagName?: string;
+  children?: MarkdownTreeNode[];
+};
+
+const CITATION_BLOCKS = new Set(['p', 'li', 'td', 'th', 'blockquote', 'h1', 'h2', 'h3', 'h4']);
+
+function collectLeafMarkdownBlocks(tree: MarkdownTreeNode): Array<{ block: MarkdownTreeNode; text: string }> {
+  const blocks: Array<{ block: MarkdownTreeNode; text: string }> = [];
+  const visit = (node: MarkdownTreeNode): { text: string; hasBlock: boolean } => {
+    if (node.type === 'text') return { text: node.value ?? '', hasBlock: false };
+    const children = node.children?.map(visit) ?? [];
+    const text = children.map((child) => child.text).join('');
+    const hasDescendantBlock = children.some((child) => child.hasBlock);
+    const isBlock = node.type === 'element' && CITATION_BLOCKS.has(node.tagName ?? '');
+    if (isBlock && !hasDescendantBlock) blocks.push({ block: node, text });
+    return { text, hasBlock: isBlock || hasDescendantBlock };
+  };
+  visit(tree);
+  return blocks;
 }
 
 function flattenReactText(node: ReactNode): string {
@@ -129,9 +154,10 @@ function renderWithClaimCitations(
       return node.map((item, idx) => walk(item, `${keyPrefix}-${idx}`));
     }
 
-    if (isValidElement<{ children?: ReactNode }>(node)) {
+    if (isValidElement<{ children?: ReactNode; node?: MarkdownTreeNode }>(node)) {
       // Never inject buttons inside links or code blocks; if an insertion offset ends inside/at them, place after
-      if (node.type === 'a' || node.type === 'code' || node.type === 'pre') {
+      const tag = node.props.node?.tagName ?? node.type;
+      if (tag === 'a' || tag === 'code' || tag === 'pre') {
         const innerLen = node.props?.children !== undefined ? flattenReactText(node.props.children).length : 0;
         cursor += innerLen;
         const trailingChips = consumeDueAtOrBefore(cursor, keyPrefix);
@@ -278,40 +304,47 @@ export function MarkdownRenderer({
   citationSupports = [],
   onSelectCitation,
 }: MarkdownRendererProps) {
-  const withCitations = (children: ReactNode) =>
-    renderWithClaimCitations(children, citationSupports, references, onSelectCitation);
+  let supportsByBlock = new Map<MarkdownTreeNode, CitationSupport[]>();
+  const indexClaims = () => (tree: MarkdownTreeNode) => {
+    if (citationSupports.length && references.length && onSelectCitation) {
+      supportsByBlock = collectUnambiguousClaimSupports(collectLeafMarkdownBlocks(tree), citationSupports);
+    }
+  };
+  const withCitations = (children: ReactNode, node?: MarkdownTreeNode) =>
+    renderWithClaimCitations(children, node ? supportsByBlock.get(node) : undefined, references, onSelectCitation);
 
   return (
     <div className={`luma-prose ${className}`}>
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
+        rehypePlugins={[indexClaims]}
         components={{
-          p({ children }) {
-            return <p>{withCitations(children)}</p>;
+          p({ children, node }) {
+            return <p>{withCitations(children, node)}</p>;
           },
-          li({ children }) {
-            return <li>{withCitations(children)}</li>;
+          li({ children, node }) {
+            return <li>{withCitations(children, node)}</li>;
           },
-          td({ children }) {
-            return <td>{withCitations(children)}</td>;
+          td({ children, node }) {
+            return <td>{withCitations(children, node)}</td>;
           },
-          th({ children }) {
-            return <th>{withCitations(children)}</th>;
+          th({ children, node }) {
+            return <th>{withCitations(children, node)}</th>;
           },
-          blockquote({ children }) {
-            return <blockquote>{withCitations(children)}</blockquote>;
+          blockquote({ children, node }) {
+            return <blockquote>{withCitations(children, node)}</blockquote>;
           },
-          h1({ children }) {
-            return <h1>{withCitations(children)}</h1>;
+          h1({ children, node }) {
+            return <h1>{withCitations(children, node)}</h1>;
           },
-          h2({ children }) {
-            return <h2>{withCitations(children)}</h2>;
+          h2({ children, node }) {
+            return <h2>{withCitations(children, node)}</h2>;
           },
-          h3({ children }) {
-            return <h3>{withCitations(children)}</h3>;
+          h3({ children, node }) {
+            return <h3>{withCitations(children, node)}</h3>;
           },
-          h4({ children }) {
-            return <h4>{withCitations(children)}</h4>;
+          h4({ children, node }) {
+            return <h4>{withCitations(children, node)}</h4>;
           },
           a({ href, children }) {
             if (!isSafeHref(href)) {
