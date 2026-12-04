@@ -3,12 +3,25 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createApp } from '../../server';
 import { streamChatCompletion } from '../services/api';
-import type { ChatMessage } from '../types/chat';
-import { validateFileForAttachment } from './chatLogic';
+import type { Attachment, ChatMessage } from '../types/chat';
+import { excludeSkippedPdfs, validateFileForAttachment } from './chatLogic';
 
 test('attachment validation rejects PDF and accepts plain text', () => {
   assert.match(validateFileForAttachment({ name: 'fixture.PDF', type: '', size: 120 }, 0).error ?? '', /PDF/);
   assert.equal(validateFileForAttachment({ name: 'fixture.txt', type: 'text/plain', size: 120 }, 0).valid, true);
+});
+
+test('skipping a legacy PDF changes the outgoing copy, not the saved chat', () => {
+  const pdf = { id: 'p', name: 'legacy.PDF', mimeType: '', kind: 'document', size: 1 } as Attachment;
+  const text = { id: 't', name: 'keep.txt', mimeType: 'text/plain', kind: 'document', size: 1 } as Attachment;
+  const messages: ChatMessage[] = [
+    { id: 'first', role: 'user', content: 'hi', createdAt: 1, attachments: [pdf, text] },
+    { id: 'second', role: 'user', content: 'hi again', createdAt: 2, attachments: [pdf] },
+  ];
+  const filtered = excludeSkippedPdfs(messages, new Set(['first']));
+  assert.deepEqual(filtered[0].attachments, [text]);
+  assert.deepEqual(messages[0].attachments, [pdf, text]);
+  assert.deepEqual(filtered[1].attachments, [pdf]);
 });
 
 test('chat API rejects PDF before upstream and distinguishes complete or interrupted replies', async (t) => {
@@ -93,10 +106,23 @@ test('chat API rejects PDF before upstream and distinguishes complete or interru
   assert.doesNotMatch(body, /"done":true/);
 
   upstreamType = 'application/json';
-  upstreamBody = JSON.stringify({ choices: [{ message: { content: 'JSON fallback' } }] });
+  upstreamBody = JSON.stringify({ choices: [{ message: { content: 'JSON fallback' }, finish_reason: 'stop' }] });
   body = await (await send(plain)).text();
   assert.equal(readDeltas(body), 'JSON fallback');
   assert.match(body, /"done":true/);
+
+  for (const finish_reason of ['length', 'content_filter', null, undefined]) {
+    upstreamBody = JSON.stringify({ choices: [{ message: { content: 'Partial JSON answer' }, finish_reason }] });
+    body = await (await send(plain)).text();
+    assert.equal(readDeltas(body), 'Partial JSON answer');
+    assert.match(body, /interrupted before completion/);
+    assert.doesNotMatch(body, /"done":true/);
+  }
+
+  upstreamBody = JSON.stringify({ error: { message: 'fixture did not complete' } });
+  body = await (await send(plain)).text();
+  assert.doesNotMatch(body, /"done":true/);
+  assert.match(body, /"error":/);
 });
 
 test('browser client preserves partial text and rejects EOF without a complete terminal event', async (t) => {

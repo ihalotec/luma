@@ -13,6 +13,12 @@ const PORT = Number(process.env.PORT || 3000);
 const DEFAULT_LLM_BASE_URL = 'https://dashboard.ccs.halotec.my.id/v1';
 const LOCKED_MODEL = 'luna';
 
+function chatTerminalFrame(finishReason: unknown, sawDoneMarker = false) {
+  return finishReason === 'stop' || (finishReason === undefined && sawDoneMarker)
+    ? { done: true }
+    : { error: 'Response was interrupted before completion. Please try again.' };
+}
+
 const ALLOWED_MIME_TYPES = new Set([
   'image/png',
   'image/jpeg',
@@ -687,7 +693,9 @@ export function createApp() {
       // Handle non-SSE JSON fallback if the proxy returns a single JSON completion
       if (contentType.includes('application/json')) {
         const payload = (await upstream.json()) as {
+          error?: { message?: string } | string;
           choices?: Array<{
+            finish_reason?: string | null;
             message?: {
               content?: string;
               reasoning_content?: string;
@@ -696,7 +704,13 @@ export function createApp() {
           }>;
           citations?: string[];
         };
-        const msg = payload.choices?.[0]?.message;
+        if (payload?.error) {
+          throw new Error(typeof payload.error === 'string'
+            ? payload.error
+            : payload.error.message || 'Upstream completion error.');
+        }
+        const choice = payload?.choices?.[0];
+        const msg = choice?.message;
         const reasoning = msg?.reasoning_content || msg?.reasoning;
         if (reasoning && !res.writableEnded) {
           res.write(`data: ${JSON.stringify({ thoughtDelta: reasoning })}\n\n`);
@@ -715,7 +729,7 @@ export function createApp() {
             res.write(`data: ${JSON.stringify({ delta: fullAnswer })}\n\n`);
           }
         }
-        if (Array.isArray(payload.citations)) {
+        if (Array.isArray(payload?.citations)) {
           let added = false;
           for (const url of payload.citations) {
             if (addSafeReference(url)) added = true;
@@ -725,7 +739,7 @@ export function createApp() {
           }
         }
         if (!res.writableEnded) {
-          res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
+          res.write(`data: ${JSON.stringify(chatTerminalFrame(msg ? choice?.finish_reason : undefined))}\n\n`);
           res.end();
         }
         return;
@@ -881,11 +895,7 @@ export function createApp() {
       emitThinkingDoneIfNeeded();
 
       if (!res.writableEnded) {
-        const completed =
-          finishReason === 'stop' || (finishReason === undefined && sawDoneMarker);
-        const terminal = completed
-          ? { done: true }
-          : { error: 'Response was interrupted before completion. Please try again.' };
+        const terminal = chatTerminalFrame(finishReason, sawDoneMarker);
         res.write(`data: ${JSON.stringify(terminal)}\n\n`);
         res.end();
       }
