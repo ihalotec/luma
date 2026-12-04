@@ -19,7 +19,6 @@ export const ALLOWED_IMAGE_MIME_TYPES = new Set([
 ]);
 
 export const ALLOWED_DOC_MIME_TYPES = new Set([
-  'application/pdf',
   'text/plain',
   'text/markdown',
   'text/csv',
@@ -58,6 +57,9 @@ export function validateFileForAttachment(
   }
 
   const normalizedType = normalizeMimeType(file.type, file.name);
+  if (normalizedType === 'application/pdf' || /\.pdf$/i.test(file.name.trim())) {
+    return { valid: false, error: 'PDF attachments are not supported. Attach the text as TXT or Markdown instead.' };
+  }
   if (ALLOWED_IMAGE_MIME_TYPES.has(normalizedType)) {
     return { valid: true, kind: 'image' };
   }
@@ -68,7 +70,7 @@ export function validateFileForAttachment(
 
   return {
     valid: false,
-    error: `Unsupported file type for "${file.name}". Use PNG, JPG, WebP, PDF, TXT, MD, CSV, or JSON.`,
+    error: `Unsupported file type for "${file.name}". Use PNG, JPG, WebP, GIF, TXT, MD, CSV, or JSON.`,
   };
 }
 
