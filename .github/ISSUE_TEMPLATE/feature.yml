@@ -1,0 +1,22 @@
+name: Feature request
+description: Propose an improvement to Luma's chat, workspace, Studio, or developer experience.
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: User problem
+      description: What is the current workflow, and where does it fall short?
+    validations:
+      required: true
+  - type: textarea
+    id: proposed
+    attributes:
+      label: Proposed behavior and acceptance checks
+      description: Describe a small testable outcome, including any UX or accessibility expectations.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives and trade-offs
+      description: If relevant, mention provider portability, saved history, and privacy implications. Do not attach real user content.

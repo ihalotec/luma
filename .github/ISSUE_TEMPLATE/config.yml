@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security concern
+    url: https://github.com/ihalotec/luma/security/policy
+    about: Check the private reporting instructions before sharing any vulnerability details.
