@@ -2,6 +2,10 @@ name: Draft release notes
 on:
   workflow_dispatch:
     inputs:
+      from_commit:
+        description: Full SHA of the earlier main-history commit to start release notes after
+        type: string
+        required: true
       create_or_update_draft:
         description: Create or update an unpublished release draft
         type: boolean
@@ -19,8 +23,29 @@ jobs:
       contents: write
       pull-requests: read
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate release-note baseline
+        shell: bash
+        env:
+          BASELINE: ${{ inputs.from_commit }}
+        run: |
+          if [[ ! "$BASELINE" =~ ^[0-9a-f]{40}$ ]]; then
+            echo 'Enter the full lowercase SHA of an earlier commit on main.' >&2
+            exit 1
+          fi
+          if [[ "$(git cat-file -t "$BASELINE" 2>/dev/null)" != commit ]] ||
+             [[ "$BASELINE" == "$GITHUB_SHA" ]] ||
+             ! git merge-base --is-ancestor "$BASELINE" "$GITHUB_SHA"; then
+            echo 'The baseline must be an existing commit strictly before the selected main commit.' >&2
+            exit 1
+          fi
       - uses: release-drafter/release-drafter@d1a19e60e81a7e650d00a7de9277f87e439117ea # v7.11.0
         with:
           config-name: release-drafter.yml
           commitish: ${{ github.sha }}
+          from: ${{ inputs.from_commit }}
           publish: false

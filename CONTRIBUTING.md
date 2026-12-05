@@ -35,3 +35,7 @@ npm run test:e2e
 The existing [Luma CI workflow](.github/workflows/luma-streamed-grounding.yml) checks same-repository pull requests targeting `main`; PRs submitted from external forks do not run the job automatically. Include the checks you ran and any limits in the PR. Maintainers can repeat checks on a trusted branch after reviewing external changes.
 
 Reviewers should call out changes to the browser/server message contract, provider compatibility, local history, or source attribution separately. A green synthetic suite does not certify a production deployment or a live model provider.
+
+## Draft release notes
+
+Maintainers can run **Draft release notes** from the canonical `ihalotec/luma` repository on `main` only. Supply the full commit SHA to start collecting changes **after** in `from_commit`. For the first draft, select an existing earlier commit before the work you want included. For later drafts, use the commit of the previous published release (for example, obtain it with `git rev-list -n 1 <previous-tag>`). Check **Create or update an unpublished release draft** explicitly; it is off by default. Review the draft before any separate publication decision. This workflow does not publish a release or create a Git tag.
