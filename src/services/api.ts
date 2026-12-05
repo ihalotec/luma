@@ -1,6 +1,9 @@
 import type {
+  ActivityStep,
   Attachment,
   ChatMessage,
+  ChatModelId,
+  CitationSupport,
   DocumentArtifact,
   HtmlArtifact,
   ReasoningMode,
@@ -12,8 +15,17 @@ import type {
   VisualArtifact,
 } from '../types/chat';
 
+export class StreamInterruptedError extends Error {
+  readonly streamStatus = 'interrupted' as const;
+  constructor(message = 'Response was interrupted before completion. Please try again.') {
+    super(message);
+    this.name = 'StreamInterruptedError';
+  }
+}
+
 interface StreamChatParams {
   messages: ChatMessage[];
+  model?: ChatModelId;
   reasoningMode: ReasoningMode;
   responseTone: ResponseTone;
   customInstructions: string;
@@ -21,10 +33,11 @@ interface StreamChatParams {
   useWebSearch?: boolean;
   signal?: AbortSignal;
   onDelta: (chunk: string) => void;
-  onThoughtDelta?: (chunk: string) => void;
   onThinkingDuration?: (durationMs: number) => void;
   onSearchQueries?: (queries: string[]) => void;
   onReferences?: (references: SearchReference[]) => void;
+  onCitationSupports?: (supports: CitationSupport[]) => void;
+  onActivity?: (step: ActivityStep) => void;
 }
 
 function serializeAttachments(attachments?: Attachment[]) {
@@ -37,8 +50,54 @@ function serializeAttachments(attachments?: Attachment[]) {
   }));
 }
 
+async function readJsonResponse<T extends Record<string, unknown>>(
+  response: Response,
+  fallbackError: string
+): Promise<T> {
+  const rawText = await response.text();
+  const trimmed = rawText.trim();
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  const looksLikeHtml = contentType.includes('text/html') || /^<!doctype|^<html/i.test(trimmed);
+
+  let payload: (T & { error?: string }) | null = null;
+  if (trimmed && !looksLikeHtml) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object') {
+        payload = parsed as T & { error?: string };
+      }
+    } catch {
+      payload = null;
+    }
+  }
+
+  if (!response.ok) {
+    if (payload?.error) {
+      throw new Error(payload.error);
+    }
+    if (looksLikeHtml) {
+      throw new Error(
+        `The server returned an HTML error page (HTTP ${response.status}). The request may have timed out — please try again.`
+      );
+    }
+    throw new Error(`${fallbackError} (${response.status}).`);
+  }
+
+  if (!payload) {
+    if (looksLikeHtml) {
+      throw new Error(
+        'The server returned an HTML page instead of structured JSON. Please retry your request.'
+      );
+    }
+    throw new Error('The server returned an unreadable response. Please try again.');
+  }
+
+  return payload;
+}
+
 export async function streamChatCompletion({
   messages,
+  model = 'luna',
   reasoningMode,
   responseTone,
   customInstructions,
@@ -46,10 +105,11 @@ export async function streamChatCompletion({
   useWebSearch = true,
   signal,
   onDelta,
-  onThoughtDelta,
   onThinkingDuration,
   onSearchQueries,
   onReferences,
+  onCitationSupports,
+  onActivity,
 }: StreamChatParams): Promise<string> {
   const response = await fetch('/api/chat/stream', {
     method: 'POST',
@@ -61,6 +121,7 @@ export async function streamChatCompletion({
         content: m.content,
         attachments: serializeAttachments(m.attachments),
       })),
+      model,
       reasoningMode,
       responseTone,
       customInstructions,
@@ -70,12 +131,18 @@ export async function streamChatCompletion({
   });
 
   if (!response.ok) {
+    const raw = await response.text();
     let errorMsg = `Request failed (${response.status}).`;
-    try {
-      const payload = await response.json();
-      if (payload?.error) errorMsg = payload.error;
-    } catch {
-      // Ignore parse error on non-JSON failure
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('{')) {
+      try {
+        const payload = JSON.parse(trimmed) as { error?: string };
+        if (payload?.error) errorMsg = payload.error;
+      } catch {
+        // Keep status message
+      }
+    } else if (/^<!doctype|^<html/i.test(trimmed)) {
+      errorMsg = `The server returned an HTML error page (HTTP ${response.status}). Please try again.`;
     }
     throw new Error(errorMsg);
   }
@@ -101,10 +168,11 @@ export async function streamChatCompletion({
 
     const parsed = JSON.parse(jsonText) as {
       delta?: string;
-      thoughtDelta?: string;
       thinkingDurationMs?: number;
       searchQueries?: string[];
       references?: SearchReference[];
+      citationSupports?: CitationSupport[];
+      activity?: ActivityStep;
       done?: boolean;
       error?: string;
     };
@@ -112,8 +180,8 @@ export async function streamChatCompletion({
       throw new Error(parsed.error);
     }
     if (parsed.done === true) completed = true;
-    if (parsed.thoughtDelta) {
-      onThoughtDelta?.(parsed.thoughtDelta);
+    if (parsed.activity) {
+      onActivity?.(parsed.activity);
     }
     if (typeof parsed.thinkingDurationMs === 'number') {
       onThinkingDuration?.(parsed.thinkingDurationMs);
@@ -124,49 +192,87 @@ export async function streamChatCompletion({
     if (Array.isArray(parsed.references)) {
       onReferences?.(parsed.references);
     }
+    if (Array.isArray(parsed.citationSupports)) {
+      onCitationSupports?.(parsed.citationSupports);
+    }
     if (parsed.delta) {
       fullText += parsed.delta;
       onDelta(parsed.delta);
     }
   };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
+  try {
+    while (true) {
+      if (signal?.aborted) {
+        await reader.cancel().catch(() => {});
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
 
-    const events = buffer.split(/\r?\n\r?\n/);
-    buffer = events.pop() ?? '';
+      const events = buffer.split(/\r?\n\r?\n/);
+      buffer = events.pop() ?? '';
 
-    for (const rawEvent of events) {
-      processRawEvent(rawEvent);
-    }
-  }
-
-  buffer += decoder.decode();
-  if (buffer.trim()) {
-    for (const rawEvent of buffer.split(/\r?\n\r?\n/)) {
-      try {
+      for (const rawEvent of events) {
         processRawEvent(rawEvent);
-      } catch (err) {
-        if (!(err instanceof SyntaxError)) {
-          throw err;
-        }
       }
     }
+
+    buffer += decoder.decode();
+    // Only process events that ended cleanly with an SSE frame boundary (\r?\n\r?\n).
+    // Any remaining unframed tail (e.g. truncated `data: {"done":true}` without `\n\n`) must be rejected.
+    if (buffer.includes('\n\n') || buffer.includes('\r\n\r\n')) {
+      const completeEvents = buffer.split(/\r?\n\r?\n/);
+      completeEvents.pop();
+      for (const rawEvent of completeEvents) {
+        processRawEvent(rawEvent);
+      }
+    }
+  } catch (err) {
+    if ((err instanceof DOMException && err.name === 'AbortError') || signal?.aborted) {
+      await reader.cancel().catch(() => {});
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    throw err;
   }
 
   if (!completed) {
-    throw new Error('Response was interrupted before completion. Please try again.');
+    throw new StreamInterruptedError('Response was interrupted before completion. Please try again.');
   }
 
   return fullText;
 }
 
+export async function generateConversationTitle(params: {
+  messages: Array<{ role: 'user' | 'assistant'; content: string }>;
+  model?: ChatModelId;
+  signal?: AbortSignal;
+}): Promise<string | null> {
+  try {
+    const response = await fetch('/api/chat/title', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: params.signal,
+      body: JSON.stringify({
+        model: params.model ?? 'luna',
+        messages: params.messages,
+      }),
+    });
+    const payload = await readJsonResponse<{ title?: string }>(response, 'Title generation failed');
+    const title = typeof payload.title === 'string' ? payload.title.trim() : '';
+    return title || null;
+  } catch {
+    return null;
+  }
+}
+
 export async function generateDocumentTool(params: {
+  model?: ChatModelId;
   prompt: string;
   existingContent?: string;
   refinementInstruction?: string;
+  conversationContext?: string;
   attachments?: Attachment[];
   signal?: AbortSignal;
 }): Promise<{ summary: string; artifact: DocumentArtifact }> {
@@ -175,17 +281,22 @@ export async function generateDocumentTool(params: {
     headers: { 'Content-Type': 'application/json' },
     signal: params.signal,
     body: JSON.stringify({
+      model: params.model ?? 'luna',
       prompt: params.prompt,
       existingContent: params.existingContent,
       refinementInstruction: params.refinementInstruction,
+      conversationContext: params.conversationContext,
       attachments: serializeAttachments(params.attachments),
     }),
   });
 
-  const payload = await response.json();
-  if (!response.ok) {
-    throw new Error(payload?.error || `Document generation failed (${response.status}).`);
-  }
+  const payload = await readJsonResponse<{
+    summary: string;
+    title: string;
+    subtitle: string;
+    category: string;
+    content: string;
+  }>(response, 'Document generation failed');
 
   return {
     summary: payload.summary,
@@ -202,11 +313,13 @@ export async function generateDocumentTool(params: {
 }
 
 export async function generateSlidesTool(params: {
+  model?: ChatModelId;
   prompt: string;
   slideCount?: number;
   theme?: SlideThemeId;
   existingSlides?: SlideItem[];
   refinementInstruction?: string;
+  conversationContext?: string;
   attachments?: Attachment[];
   signal?: AbortSignal;
 }): Promise<{ summary: string; artifact: SlideDeckArtifact }> {
@@ -215,19 +328,24 @@ export async function generateSlidesTool(params: {
     headers: { 'Content-Type': 'application/json' },
     signal: params.signal,
     body: JSON.stringify({
+      model: params.model ?? 'luna',
       prompt: params.prompt,
       slideCount: params.slideCount,
       theme: params.theme,
       existingSlides: params.existingSlides,
       refinementInstruction: params.refinementInstruction,
+      conversationContext: params.conversationContext,
       attachments: serializeAttachments(params.attachments),
     }),
   });
 
-  const payload = await response.json();
-  if (!response.ok) {
-    throw new Error(payload?.error || `Slide generation failed (${response.status}).`);
-  }
+  const payload = await readJsonResponse<{
+    summary: string;
+    title: string;
+    subtitle: string;
+    theme: SlideThemeId;
+    slides: SlideItem[];
+  }>(response, 'Slide generation failed');
 
   return {
     summary: payload.summary,
@@ -244,11 +362,13 @@ export async function generateSlidesTool(params: {
 }
 
 export async function generateVisualTool(params: {
+  model?: ChatModelId;
   prompt: string;
   style?: string;
   aspectRatio?: '1:1' | '16:9' | '4:3';
   existingSvg?: string;
   refinementInstruction?: string;
+  conversationContext?: string;
   signal?: AbortSignal;
 }): Promise<{ summary: string; artifact: VisualArtifact }> {
   const response = await fetch('/api/tools/visual', {
@@ -256,18 +376,24 @@ export async function generateVisualTool(params: {
     headers: { 'Content-Type': 'application/json' },
     signal: params.signal,
     body: JSON.stringify({
+      model: params.model ?? 'luna',
       prompt: params.prompt,
       style: params.style,
       aspectRatio: params.aspectRatio,
       existingSvg: params.existingSvg,
       refinementInstruction: params.refinementInstruction,
+      conversationContext: params.conversationContext,
     }),
   });
 
-  const payload = await response.json();
-  if (!response.ok) {
-    throw new Error(payload?.error || `Image generation failed (${response.status}).`);
-  }
+  const payload = await readJsonResponse<{
+    summary: string;
+    title: string;
+    style: string;
+    aspectRatio: '1:1' | '16:9' | '4:3';
+    palette: string[];
+    svgMarkup: string;
+  }>(response, 'Image generation failed');
 
   return {
     summary: payload.summary,
@@ -286,9 +412,11 @@ export async function generateVisualTool(params: {
 }
 
 export async function generateHtmlTool(params: {
+  model?: ChatModelId;
   prompt: string;
   existingHtml?: string;
   refinementInstruction?: string;
+  conversationContext?: string;
   attachments?: Attachment[];
   signal?: AbortSignal;
 }): Promise<{ summary: string; artifact: HtmlArtifact }> {
@@ -297,17 +425,21 @@ export async function generateHtmlTool(params: {
     headers: { 'Content-Type': 'application/json' },
     signal: params.signal,
     body: JSON.stringify({
+      model: params.model ?? 'luna',
       prompt: params.prompt,
       existingHtml: params.existingHtml,
       refinementInstruction: params.refinementInstruction,
+      conversationContext: params.conversationContext,
       attachments: serializeAttachments(params.attachments),
     }),
   });
 
-  const payload = await response.json();
-  if (!response.ok) {
-    throw new Error(payload?.error || `HTML generation failed (${response.status}).`);
-  }
+  const payload = await readJsonResponse<{
+    summary: string;
+    title: string;
+    subtitle: string;
+    html: string;
+  }>(response, 'HTML generation failed');
 
   return {
     summary: payload.summary,
@@ -321,3 +453,4 @@ export async function generateHtmlTool(params: {
     },
   };
 }
+

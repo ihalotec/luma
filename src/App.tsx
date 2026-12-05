@@ -6,6 +6,7 @@ import {
   Code2,
   Folder,
   Image as ImageIcon,
+  MessageSquareDashed,
   Paperclip,
   Plus,
   Presentation,
@@ -13,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  ActivityStep,
   ArtifactComment,
   Attachment,
   ChatMessage,
@@ -20,6 +22,7 @@ import type {
   DocumentArtifact,
   ProjectColor,
   ProjectFolder,
+  SearchReference,
   SidebarMode,
   SkillCategory,
   StudioArtifact,
@@ -30,11 +33,15 @@ import type {
   WorkspaceView,
 } from './types/chat';
 import {
+  buildConversationContextSummary,
   excludeSkippedPdfs,
+  finalizeActivitySteps,
   formatArtifactCommentsForChat,
   generateThreadTitle,
   getNextSidebarMode,
+  shouldAutoRenameThread,
   slugifySkillName,
+  upsertActivityStep,
 } from './utils/chatLogic';
 import {
   createDefaultSkills,
@@ -44,11 +51,13 @@ import {
   LONG_SAMPLE_THREAD_ID,
 } from './utils/seedData';
 import {
+  generateConversationTitle,
   generateDocumentTool,
   generateHtmlTool,
   generateSlidesTool,
   generateVisualTool,
   streamChatCompletion,
+  StreamInterruptedError,
 } from './services/api';
 import { Sidebar } from './components/Sidebar';
 import { getSidebarToggleMeta, SidebarStateIcon } from './components/SidebarStateIcon';
@@ -56,6 +65,7 @@ import { ChatComposer, filesToAttachments } from './components/ChatComposer';
 import { MessageList } from './components/MessageList';
 import { MessageDotNav } from './components/MessageDotNav';
 import { StudioPanel } from './components/StudioPanel';
+import { SourcesPanel } from './components/AssistantMetaBlocks';
 import { SettingsPage } from './components/SettingsPage';
 import { SkillsPage } from './components/SkillsPage';
 import { LumaMark } from './components/LumaMark';
@@ -74,9 +84,11 @@ const MAX_STUDIO_WIDTH = 68;
 
 const DEFAULT_SETTINGS: UserSettings = {
   theme: 'light',
+  model: 'luna',
   reasoningMode: 'fast',
   responseTone: 'balanced',
   customInstructions: '',
+  autoGenerateTitles: true,
 };
 
 function loadInitialProjects(): ProjectFolder[] {
@@ -91,6 +103,41 @@ function loadInitialProjects(): ProjectFolder[] {
   return createSeedProjects();
 }
 
+function sanitizeLoadedThreads(rawThreads: unknown[]): ChatThread[] {
+  return rawThreads.map((rawThread) => {
+    const thread = rawThread as ChatThread;
+    return {
+      ...thread,
+      messages: Array.isArray(thread.messages)
+        ? thread.messages.map((rawMsg) => {
+            const copy = { ...rawMsg } as ChatMessage & { thinking?: unknown };
+            delete copy.thinking;
+            if (copy.role === 'assistant' && copy.streamStatus === 'streaming') {
+              copy.streamStatus = 'interrupted';
+              copy.error = 'Response was interrupted before completion. Please try again.';
+              copy.activitySteps = finalizeActivitySteps(
+                Array.isArray(copy.activitySteps) ? copy.activitySteps : [],
+                'interrupted'
+              );
+            }
+            // Never retain metadata text absent from the saved public answer or unfinalized turns.
+            copy.citationSupports =
+              copy.streamStatus === 'done' && Array.isArray(copy.citationSupports)
+                ? copy.citationSupports.filter(
+                    (support) =>
+                      typeof support?.text === 'string' &&
+                      support.text.trim().length > 0 &&
+                      typeof copy.content === 'string' &&
+                      copy.content.includes(support.text)
+                  )
+                : undefined;
+            return copy as ChatMessage;
+          })
+        : [],
+    };
+  });
+}
+
 function loadInitialThreads(): ChatThread[] {
   try {
     const raw = window.localStorage.getItem(STORAGE_THREADS_KEY);
@@ -100,13 +147,14 @@ function loadInitialThreads(): ChatThread[] {
     }
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed)) {
+      const sanitized = sanitizeLoadedThreads(parsed);
       const alreadySeeded = window.localStorage.getItem(STORAGE_LONG_CHAT_SEEDED_KEY) === '1';
       if (!alreadySeeded) {
         window.localStorage.setItem(STORAGE_LONG_CHAT_SEEDED_KEY, '1');
-        const withoutOldSample = parsed.filter((t: ChatThread) => t.id !== LONG_SAMPLE_THREAD_ID);
+        const withoutOldSample = sanitized.filter((t) => t.id !== LONG_SAMPLE_THREAD_ID);
         return [createLongSampleThread(), ...withoutOldSample];
       }
-      return parsed;
+      return sanitized;
     }
   } catch {
     // Ignore corrupt storage
@@ -230,6 +278,11 @@ export default function App() {
   const [isRefiningStudio, setIsRefiningStudio] = useState(false);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
+  const [expandedActivityById, setExpandedActivityById] = useState<Record<string, boolean>>({});
+  const [sourcesPanelState, setSourcesPanelState] = useState<{
+    messageId: string;
+    highlightedSourceId: string | null;
+  } | null>(null);
   const [isWindowDraggingFile, setIsWindowDraggingFile] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
@@ -245,6 +298,12 @@ export default function App() {
   const prevMessageCountRef = useRef<number>(
     threads.find((t) => t.id === activeThreadId)?.messages.length ?? 0
   );
+  const threadsRef = useRef<ChatThread[]>(threads);
+  threadsRef.current = threads;
+  const runTurnLockRef = useRef(false);
+  const inFlightTitleThreadsRef = useRef<Set<string>>(new Set());
+  const titleEpochByThreadRef = useRef<Map<string, number>>(new Map());
+  const workspaceResetEpochRef = useRef(0);
 
   const notify = useCallback((message: string) => {
     setToastMessage(message);
@@ -360,6 +419,33 @@ export default function App() {
     return null;
   }, [activeArtifactId, currentMessages]);
 
+  const activeSourcesMessage = useMemo(
+    () =>
+      sourcesPanelState
+        ? currentMessages.find((m) => m.id === sourcesPanelState.messageId) ?? null
+        : null,
+    [currentMessages, sourcesPanelState]
+  );
+
+  const handleToggleActivityExpanded = useCallback((messageId: string) => {
+    setExpandedActivityById((prev) => ({
+      ...prev,
+      [messageId]: !prev[messageId],
+    }));
+  }, []);
+
+  const handleOpenSources = useCallback((messageId: string, ref?: SearchReference) => {
+    setSourcesPanelState((prev) => {
+      if (!ref && prev?.messageId === messageId && !prev.highlightedSourceId) {
+        return null;
+      }
+      return {
+        messageId,
+        highlightedSourceId: ref?.id ?? null,
+      };
+    });
+  }, []);
+
   // Drag-to-resize Studio panel
   const handleStartStudioResize = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -443,9 +529,25 @@ export default function App() {
     setTemporaryMessages([]);
     setIsTemporaryMode(false);
     setActiveArtifactId(null);
+    setSourcesPanelState(null);
     setToolMode(nextToolMode);
     setAttachments([]);
     setComposerValue('');
+    window.setTimeout(() => composerInputRef.current?.focus(), 40);
+  }, []);
+
+  const handleToggleTemporaryChat = useCallback(() => {
+    abortRef.current?.abort();
+    setIsBusy(false);
+    setActiveView('chat');
+    setActiveThreadId(null);
+    setActiveProjectId(null);
+    setTemporaryMessages([]);
+    setActiveArtifactId(null);
+    setSourcesPanelState(null);
+    setAttachments([]);
+    setComposerValue('');
+    setIsTemporaryMode((prev) => !prev);
     window.setTimeout(() => composerInputRef.current?.focus(), 40);
   }, []);
 
@@ -495,6 +597,70 @@ export default function App() {
     setSkippedPdfMessages((previous) => new Set([...previous, messageId]));
   };
 
+  const maybeAutoRenameThread = useCallback(
+    async (
+      sessionThreadId: string | null,
+      temporary: boolean,
+      conversationMessages: ChatMessage[]
+    ) => {
+      if (!settings.autoGenerateTitles || temporary || !sessionThreadId) return;
+      if (inFlightTitleThreadsRef.current.has(sessionThreadId)) return;
+
+      const targetThread = threadsRef.current.find((t) => t.id === sessionThreadId);
+      if (!targetThread) return;
+      if (
+        !shouldAutoRenameThread(
+          {
+            title: targetThread.title,
+            titleLockedByUser: targetThread.titleLockedByUser,
+            titleAutoGenerated: targetThread.titleAutoGenerated,
+            messages: conversationMessages,
+          },
+          settings.autoGenerateTitles
+        )
+      ) {
+        return;
+      }
+
+      const compactMessages = conversationMessages
+        .filter((m) => !m.error && m.content.trim().length > 0)
+        .slice(-6)
+        .map((m) => ({
+          role: m.role,
+          content: m.content.trim().slice(0, 600),
+        }));
+      if (compactMessages.length === 0) return;
+
+      const requestResetEpoch = workspaceResetEpochRef.current;
+      const requestThreadEpoch = titleEpochByThreadRef.current.get(sessionThreadId) ?? 0;
+      inFlightTitleThreadsRef.current.add(sessionThreadId);
+
+      try {
+        const generated = await generateConversationTitle({
+          model: settings.model,
+          messages: compactMessages,
+        });
+        if (!generated) return;
+        if (workspaceResetEpochRef.current !== requestResetEpoch) return;
+        if ((titleEpochByThreadRef.current.get(sessionThreadId) ?? 0) !== requestThreadEpoch) {
+          return;
+        }
+
+        setThreads((prev) =>
+          prev.map((t) => {
+            if (t.id !== sessionThreadId || t.titleLockedByUser || t.titleAutoGenerated) {
+              return t;
+            }
+            return { ...t, title: generated, titleAutoGenerated: true };
+          })
+        );
+      } finally {
+        inFlightTitleThreadsRef.current.delete(sessionThreadId);
+      }
+    },
+    [settings.autoGenerateTitles, settings.model]
+  );
+
   const runAssistantTurn = useCallback(
     async ({
       sessionThreadId,
@@ -519,65 +685,195 @@ export default function App() {
         lastUser && skippedPdfMessages.has(lastUser.id)
           ? lastUser.attachments ?? []
           : promptAttachments;
+      const conversationContext = buildConversationContextSummary(requestHistory.slice(0, -1));
+
+      const startedAt = Date.now();
+      const studioStepLabel: Record<Exclude<ToolMode, 'chat'>, { label: string; detail: string }> = {
+        doc: {
+          label: 'Drafting structured document',
+          detail: 'Organizing sections, headings, and key takeaways in Doc Studio',
+        },
+        slides: {
+          label: `Designing ${slideCount}-slide presentation`,
+          detail: 'Structuring narrative flow, layouts, and visual hierarchy',
+        },
+        visual: {
+          label: `Designing ${visualAspectRatio} visual artwork`,
+          detail: 'Composing vector geometry, color palette, and clean layout',
+        },
+        html: {
+          label: 'Building interactive HTML prototype',
+          detail: conversationContext
+            ? 'Translating recent conversation context into a self-contained HTML5 page'
+            : 'Writing responsive layout, styling, and interactive script',
+        },
+      };
+
+      const initialSteps: ActivityStep[] =
+        mode === 'chat'
+          ? [
+              {
+                id: 'step-analyze',
+                kind: 'analyze',
+                label: 'Understanding your request',
+                status: 'running',
+              },
+            ]
+          : [
+              {
+                id: 'step-analyze',
+                kind: 'analyze',
+                label: conversationContext
+                  ? 'Reviewing conversation context & request'
+                  : 'Understanding your request',
+                status: 'done',
+              },
+              {
+                id: 'step-tool',
+                kind: 'tool',
+                label: studioStepLabel[mode].label,
+                detail: studioStepLabel[mode].detail,
+                status: 'running',
+              },
+            ];
+
+      runTurnLockRef.current = true;
+      updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
+        msgs.map((m) =>
+          m.id === assistantMsgId
+            ? {
+                ...m,
+                startedAt,
+                activitySteps: initialSteps,
+                streamStatus: 'streaming',
+                error: undefined,
+              }
+            : m
+        )
+      );
 
       const controller = new AbortController();
       abortRef.current = controller;
       setIsBusy(true);
 
+      let completedAssistantText = '';
+      let turnSucceeded = false;
+
       try {
         if (mode === 'doc') {
           const { summary, artifact } = await generateDocumentTool({
+            model: settings.model,
             prompt: promptText,
+            conversationContext,
             attachments: requestAttachments,
             signal: controller.signal,
           });
+          const elapsed = Math.max(300, Date.now() - startedAt);
           updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
             msgs.map((m) =>
-              m.id === assistantMsgId ? { ...m, content: summary, artifact, error: undefined } : m
+              m.id === assistantMsgId
+                ? {
+                    ...m,
+                    content: summary,
+                    artifact,
+                    thinkingDurationMs: elapsed,
+                    activitySteps: finalizeActivitySteps(m.activitySteps, 'done'),
+                    streamStatus: 'done',
+                    error: undefined,
+                  }
+                : m
             )
           );
           setActiveArtifactId(artifact.id);
+          completedAssistantText = `${artifact.title}: ${summary}`;
+          turnSucceeded = true;
         } else if (mode === 'slides') {
           const { summary, artifact } = await generateSlidesTool({
+            model: settings.model,
             prompt: promptText,
             slideCount,
+            conversationContext,
             attachments: requestAttachments,
             signal: controller.signal,
           });
+          const elapsed = Math.max(300, Date.now() - startedAt);
           updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
             msgs.map((m) =>
-              m.id === assistantMsgId ? { ...m, content: summary, artifact, error: undefined } : m
+              m.id === assistantMsgId
+                ? {
+                    ...m,
+                    content: summary,
+                    artifact,
+                    thinkingDurationMs: elapsed,
+                    activitySteps: finalizeActivitySteps(m.activitySteps, 'done'),
+                    streamStatus: 'done',
+                    error: undefined,
+                  }
+                : m
             )
           );
           setActiveArtifactId(artifact.id);
+          completedAssistantText = `${artifact.title}: ${summary}`;
+          turnSucceeded = true;
         } else if (mode === 'visual') {
           const { summary, artifact } = await generateVisualTool({
+            model: settings.model,
             prompt: promptText,
             aspectRatio: visualAspectRatio,
+            conversationContext,
             signal: controller.signal,
           });
+          const elapsed = Math.max(300, Date.now() - startedAt);
           updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
             msgs.map((m) =>
-              m.id === assistantMsgId ? { ...m, content: summary, artifact, error: undefined } : m
+              m.id === assistantMsgId
+                ? {
+                    ...m,
+                    content: summary,
+                    artifact,
+                    thinkingDurationMs: elapsed,
+                    activitySteps: finalizeActivitySteps(m.activitySteps, 'done'),
+                    streamStatus: 'done',
+                    error: undefined,
+                  }
+                : m
             )
           );
           setActiveArtifactId(artifact.id);
+          completedAssistantText = `${artifact.title}: ${summary}`;
+          turnSucceeded = true;
         } else if (mode === 'html') {
           const { summary, artifact } = await generateHtmlTool({
+            model: settings.model,
             prompt: promptText,
+            conversationContext,
             attachments: requestAttachments,
             signal: controller.signal,
           });
+          const elapsed = Math.max(300, Date.now() - startedAt);
           updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
             msgs.map((m) =>
-              m.id === assistantMsgId ? { ...m, content: summary, artifact, error: undefined } : m
+              m.id === assistantMsgId
+                ? {
+                    ...m,
+                    content: summary,
+                    artifact,
+                    thinkingDurationMs: elapsed,
+                    activitySteps: finalizeActivitySteps(m.activitySteps, 'done'),
+                    streamStatus: 'done',
+                    error: undefined,
+                  }
+                : m
             )
           );
           setActiveArtifactId(artifact.id);
+          completedAssistantText = `${artifact.title}: ${summary}`;
+          turnSucceeded = true;
         } else {
-          let receivedThought = false;
+          let receivedDuration = false;
           const fullText = await streamChatCompletion({
             messages: requestHistory,
+            model: settings.model,
             reasoningMode: settings.reasoningMode,
             responseTone: settings.responseTone,
             customInstructions: settings.customInstructions,
@@ -588,17 +884,17 @@ export default function App() {
             })),
             useWebSearch: true,
             signal: controller.signal,
-            onThoughtDelta: (thoughtChunk) => {
-              receivedThought = true;
+            onActivity: (step) => {
               updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
                 msgs.map((m) =>
                   m.id === assistantMsgId
-                    ? { ...m, thinking: (m.thinking ?? '') + thoughtChunk, error: undefined }
+                    ? { ...m, activitySteps: upsertActivityStep(m.activitySteps, step) }
                     : m
                 )
               );
             },
             onThinkingDuration: (ms) => {
+              receivedDuration = true;
               updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
                 msgs.map((m) =>
                   m.id === assistantMsgId ? { ...m, thinkingDurationMs: ms } : m
@@ -619,6 +915,13 @@ export default function App() {
                 )
               );
             },
+            onCitationSupports: (supports) => {
+              updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
+                msgs.map((m) =>
+                  m.id === assistantMsgId ? { ...m, citationSupports: supports } : m
+                )
+              );
+            },
             onDelta: (chunk) => {
               updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
                 msgs.map((m) =>
@@ -630,27 +933,83 @@ export default function App() {
             },
           });
 
-          if (!fullText.trim() && !receivedThought) {
-            throw new Error('No response was returned by Luna. Please try again.');
+          if (!fullText.trim()) {
+            throw new Error(
+              `No response was returned by ${settings.model === 'gemini' ? 'Gemini' : 'Luna'}. Please try again.`
+            );
           }
+
+          const totalElapsed = Math.max(300, Date.now() - startedAt);
+          updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
+            msgs.map((m) =>
+              m.id === assistantMsgId
+                ? {
+                    ...m,
+                    thinkingDurationMs: receivedDuration ? m.thinkingDurationMs : totalElapsed,
+                    activitySteps: finalizeActivitySteps(m.activitySteps, 'done'),
+                    streamStatus: 'done',
+                  }
+                : m
+            )
+          );
+          completedAssistantText = fullText;
+          turnSucceeded = true;
         }
       } catch (err) {
-        if (err instanceof DOMException && err.name === 'AbortError') {
-          // User stopped generation cleanly
+        if ((err instanceof DOMException && err.name === 'AbortError') || controller.signal.aborted) {
+          updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
+            msgs.map((m) =>
+              m.id === assistantMsgId
+                ? {
+                    ...m,
+                    activitySteps: finalizeActivitySteps(m.activitySteps, 'stopped'),
+                    streamStatus: 'stopped',
+                  }
+                : m
+            )
+          );
         } else {
           const message = err instanceof Error ? err.message : 'Something went wrong.';
+          const isInterrupted =
+            err instanceof StreamInterruptedError || /interrupted before completion/i.test(message);
+          const failureStatus = isInterrupted ? 'interrupted' : 'failed';
           updateMessagesForSession(sessionThreadId, temporary, (msgs) =>
-            msgs.map((m) => (m.id === assistantMsgId ? { ...m, error: message } : m))
+            msgs.map((m) =>
+              m.id === assistantMsgId
+                ? {
+                    ...m,
+                    activitySteps: finalizeActivitySteps(m.activitySteps, failureStatus),
+                    streamStatus: failureStatus,
+                    error: message,
+                  }
+                : m
+            )
           );
         }
       } finally {
+        runTurnLockRef.current = false;
         setIsBusy(false);
         abortRef.current = null;
+      }
+
+      if (turnSucceeded && completedAssistantText.trim()) {
+        const snapshotForTitle: ChatMessage[] = [
+          ...requestHistory,
+          {
+            id: assistantMsgId,
+            role: 'assistant',
+            content: completedAssistantText,
+            createdAt: Date.now(),
+          },
+        ];
+        void maybeAutoRenameThread(sessionThreadId, temporary, snapshotForTitle);
       }
     },
     [
       enabledSkills,
+      maybeAutoRenameThread,
       settings.customInstructions,
+      settings.model,
       settings.reasoningMode,
       settings.responseTone,
       skippedPdfMessages,
@@ -662,7 +1021,8 @@ export default function App() {
 
   const handleSubmit = async () => {
     const trimmed = composerValue.trim();
-    if (isBusy || (!trimmed && attachments.length === 0)) return;
+    if (isBusy || runTurnLockRef.current || (!trimmed && attachments.length === 0)) return;
+    runTurnLockRef.current = true;
 
     const now = Date.now();
     const userMsg: ChatMessage = {
@@ -678,7 +1038,9 @@ export default function App() {
       role: 'assistant',
       content: '',
       createdAt: now + 1,
+      startedAt: now + 1,
       toolMode,
+      streamStatus: 'streaming',
     };
 
     const nextHistory = [...currentMessages, userMsg];
@@ -691,6 +1053,7 @@ export default function App() {
       const newThread: ChatThread = {
         id: newThreadId,
         title: generateThreadTitle(trimmed, attachments, toolMode),
+        titleAutoGenerated: false,
         projectId: activeProjectId,
         createdAt: now,
         updatedAt: now,
@@ -727,7 +1090,7 @@ export default function App() {
   };
 
   const handleRegenerate = async (assistantMessageId: string) => {
-    if (isBusy) return;
+    if (isBusy || runTurnLockRef.current) return;
     const msgIdx = currentMessages.findIndex((m) => m.id === assistantMessageId);
     if (msgIdx <= 0) return;
 
@@ -735,16 +1098,20 @@ export default function App() {
     const lastUserMsg = [...historyUpToUser].reverse().find((m) => m.role === 'user');
     if (!lastUserMsg) return;
 
+    runTurnLockRef.current = true;
     updateMessagesForSession(activeThreadId, isTemporaryMode, (msgs) =>
       msgs.map((m) =>
         m.id === assistantMessageId
           ? {
               ...m,
               content: '',
-              thinking: undefined,
+              startedAt: Date.now(),
               thinkingDurationMs: undefined,
               searchQueries: undefined,
               references: undefined,
+              citationSupports: undefined,
+              activitySteps: undefined,
+              streamStatus: 'streaming',
               error: undefined,
             }
           : m
@@ -763,9 +1130,10 @@ export default function App() {
   };
 
   const handleEditUserMessage = async (messageId: string, nextContent: string) => {
-    if (isBusy) return;
+    if (isBusy || runTurnLockRef.current) return;
     const idx = currentMessages.findIndex((m) => m.id === messageId);
     if (idx === -1) return;
+    runTurnLockRef.current = true;
 
     const editedUser: ChatMessage = {
       ...currentMessages[idx],
@@ -776,8 +1144,11 @@ export default function App() {
       role: 'assistant',
       content: '',
       createdAt: Date.now(),
+      startedAt: Date.now(),
       toolMode: editedUser.toolMode ?? 'chat',
+      streamStatus: 'streaming',
     };
+    setSourcesPanelState(null);
 
     const truncated = [...currentMessages.slice(0, idx), editedUser];
     updateMessagesForSession(activeThreadId, isTemporaryMode, () => [
@@ -806,6 +1177,7 @@ export default function App() {
     setIsRefiningStudio(true);
     try {
       const { artifact } = await generateDocumentTool({
+        model: settings.model,
         prompt: doc.title,
         existingContent: doc.content,
         refinementInstruction: instruction,
@@ -827,6 +1199,7 @@ export default function App() {
     setIsRefiningStudio(true);
     try {
       const { artifact } = await generateVisualTool({
+        model: settings.model,
         prompt: nextPrompt,
         style: nextStyle || visual.style,
         aspectRatio: visual.aspectRatio,
@@ -896,6 +1269,7 @@ export default function App() {
 
       if (artifact.type === 'document') {
         const res = await generateDocumentTool({
+          model: settings.model,
           prompt: artifact.title,
           existingContent: artifact.content,
           refinementInstruction: formattedPrompt,
@@ -904,6 +1278,7 @@ export default function App() {
         nextArtifact = res.artifact;
       } else if (artifact.type === 'slides') {
         const res = await generateSlidesTool({
+          model: settings.model,
           prompt: artifact.title,
           slideCount: artifact.slides.length,
           theme: artifact.theme,
@@ -914,6 +1289,7 @@ export default function App() {
         nextArtifact = res.artifact;
       } else if (artifact.type === 'visual') {
         const res = await generateVisualTool({
+          model: settings.model,
           prompt: artifact.prompt,
           style: artifact.style,
           aspectRatio: artifact.aspectRatio,
@@ -924,6 +1300,7 @@ export default function App() {
         nextArtifact = res.artifact;
       } else {
         const res = await generateHtmlTool({
+          model: settings.model,
           prompt: artifact.title,
           existingHtml: artifact.html,
           refinementInstruction: formattedPrompt,
@@ -984,13 +1361,19 @@ export default function App() {
     setActiveProjectId(chosen?.projectId ?? null);
     // Keep Studio closed until the user clicks an artifact card, and never auto-close sidebar
     setActiveArtifactId(null);
+    setSourcesPanelState(null);
   };
 
   const handleDeleteThread = (threadId: string) => {
+    titleEpochByThreadRef.current.set(
+      threadId,
+      (titleEpochByThreadRef.current.get(threadId) ?? 0) + 1
+    );
     setThreads((prev) => prev.filter((t) => t.id !== threadId));
     if (activeThreadId === threadId) {
       setActiveThreadId(null);
       setActiveArtifactId(null);
+      setSourcesPanelState(null);
     }
     notify('Conversation deleted');
   };
@@ -1194,8 +1577,14 @@ export default function App() {
           );
         }}
         onRenameThread={(id, nextTitle) => {
+          titleEpochByThreadRef.current.set(
+            id,
+            (titleEpochByThreadRef.current.get(id) ?? 0) + 1
+          );
           setThreads((prev) =>
-            prev.map((t) => (t.id === id ? { ...t, title: nextTitle } : t))
+            prev.map((t) =>
+              t.id === id ? { ...t, title: nextTitle, titleLockedByUser: true } : t
+            )
           );
           notify('Chat renamed');
         }}
@@ -1288,15 +1677,31 @@ export default function App() {
                   <span>Back to chat</span>
                 </button>
               ) : (
-                <button
-                  type="button"
-                  onClick={() => handleNewChat('chat', activeProjectId)}
-                  aria-label="New chat"
-                  title="New chat (⌘K)"
-                  className="flex h-9 w-9 items-center justify-center rounded-lg text-neutral-600 transition-colors hover:bg-neutral-100 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white"
-                >
-                  <Plus className="h-[18px] w-[18px]" />
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={handleToggleTemporaryChat}
+                    aria-label={isTemporaryMode ? 'Exit temporary chat' : 'Temporary chat'}
+                    aria-pressed={isTemporaryMode}
+                    title={isTemporaryMode ? 'Exit temporary chat' : 'Temporary chat (not saved)'}
+                    className={`flex h-9 w-9 items-center justify-center rounded-lg transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 ${
+                      isTemporaryMode
+                        ? 'bg-teal-50 text-teal-700 ring-1 ring-teal-700/30 dark:bg-teal-950/50 dark:text-teal-300 dark:ring-teal-400/40'
+                        : 'text-neutral-600 hover:bg-neutral-100 hover:text-neutral-950 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white'
+                    }`}
+                  >
+                    <MessageSquareDashed className="h-[18px] w-[18px]" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleNewChat('chat', activeProjectId)}
+                    aria-label="New chat"
+                    title="New chat (⌘K)"
+                    className="flex h-9 w-9 items-center justify-center rounded-lg text-neutral-600 transition-colors hover:bg-neutral-100 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white"
+                  >
+                    <Plus className="h-[18px] w-[18px]" />
+                  </button>
+                </>
               )}
             </div>
           </header>
@@ -1311,18 +1716,22 @@ export default function App() {
                 onOpenSkills={() => setActiveView('skills')}
                 onExportData={handleExportAllData}
                 onResetDemoData={() => {
+                  workspaceResetEpochRef.current += 1;
                   setProjects(createSeedProjects());
                   setThreads(createSeedThreads());
                   setActiveThreadId(null);
                   setActiveProjectId(null);
                   setActiveArtifactId(null);
+                  setSourcesPanelState(null);
                   setActiveView('chat');
                   notify('Example projects & chats restored');
                 }}
                 onClearAllThreads={() => {
+                  workspaceResetEpochRef.current += 1;
                   setThreads([]);
                   setActiveThreadId(null);
                   setActiveArtifactId(null);
+                  setSourcesPanelState(null);
                   setActiveView('chat');
                   notify('All chats cleared');
                 }}
@@ -1372,6 +1781,8 @@ export default function App() {
                     onChange={setComposerValue}
                     toolMode={toolMode}
                     onToolModeChange={setToolMode}
+                    model={settings.model}
+                    onModelChange={(model) => setSettings((prev) => ({ ...prev, model }))}
                     reasoningMode={settings.reasoningMode}
                     onReasoningModeChange={(mode) =>
                       setSettings((prev) => ({ ...prev, reasoningMode: mode }))
@@ -1451,6 +1862,10 @@ export default function App() {
                       isStreaming={isBusy}
                       activeArtifactId={activeArtifact?.id ?? null}
                       highlightedMessageId={highlightedMessageId}
+                      expandedActivityById={expandedActivityById}
+                      onToggleActivityExpanded={handleToggleActivityExpanded}
+                      activeSourcesMessageId={activeSourcesMessage?.id ?? null}
+                      onOpenSources={handleOpenSources}
                       onOpenArtifact={(art) => setActiveArtifactId(art.id)}
                       onRegenerate={handleRegenerate}
                       onEditUserMessage={handleEditUserMessage}
@@ -1489,6 +1904,8 @@ export default function App() {
                     onChange={setComposerValue}
                     toolMode={toolMode}
                     onToolModeChange={setToolMode}
+                    model={settings.model}
+                    onModelChange={(model) => setSettings((prev) => ({ ...prev, model }))}
                     reasoningMode={settings.reasoningMode}
                     onReasoningModeChange={(mode) =>
                       setSettings((prev) => ({ ...prev, reasoningMode: mode }))
@@ -1569,6 +1986,23 @@ export default function App() {
             isRefining={isRefiningStudio}
           />
         )}
+
+        {activeView === 'chat' &&
+          activeSourcesMessage &&
+          (activeSourcesMessage.references?.length ?? 0) > 0 && (
+            <SourcesPanel
+              references={activeSourcesMessage.references!}
+              searchQueries={activeSourcesMessage.searchQueries}
+              highlightedSourceId={sourcesPanelState?.highlightedSourceId ?? null}
+              forceDrawer={showStudioPanel}
+              onHighlightSource={(id) =>
+                setSourcesPanelState((prev) =>
+                  prev ? { ...prev, highlightedSourceId: id } : null
+                )
+              }
+              onClose={() => setSourcesPanelState(null)}
+            />
+          )}
       </div>
 
       {/* Full-Window Drag-and-Drop Overlay */}
