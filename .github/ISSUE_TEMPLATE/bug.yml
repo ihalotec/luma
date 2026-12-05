@@ -1,0 +1,45 @@
+name: Bug report
+description: Report reproducible unexpected behavior in chat, streaming, citations, attachments, or Studio.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not include API keys, account details, or private conversation content. Use synthetic fixtures and redact logs. For security reports, see [the Luma security policy](https://github.com/ihalotec/luma/security/policy).
+  - type: input
+    id: revision
+    attributes:
+      label: Affected commit or version
+      placeholder: Branch and abbreviated commit, if known
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected area
+      options:
+        - Chat and composer
+        - Streaming, Stop, or Retry
+        - Activity, search, or citations
+        - Attachments or Studio
+        - Elysia/Bun or Express compatibility
+        - Documentation, setup, or another area
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Reproduction and observed result
+      description: List the smallest synthetic steps and tell us what happened.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected result
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment and redacted evidence
+      description: Browser/OS, Bun or Node version, backend adapter, and Luna/Gemini/synthetic stub if relevant. Never include keys or private content.
