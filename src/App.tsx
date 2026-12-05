@@ -220,7 +220,7 @@ const STARTER_ACTIONS: Array<{
 }> = [
   {
     title: 'Analyze photo or doc',
-    subtitle: 'Summarize PDFs, receipts, notes, or screenshots',
+    subtitle: 'Summarize notes, receipts, or screenshots',
     toolMode: 'chat',
     prompt: 'Summarize the key points and action items from the attached file.',
     opensFilePicker: true,
@@ -2017,7 +2017,7 @@ export default function App() {
               Drop photos or documents to attach
             </p>
             <p className="text-xs text-neutral-500 dark:text-neutral-400">
-              PNG, JPG, WebP, PDF, TXT, Markdown, CSV, or JSON
+              PNG, JPG, WebP, GIF, TXT, Markdown, CSV, or JSON
             </p>
           </div>
         </div>

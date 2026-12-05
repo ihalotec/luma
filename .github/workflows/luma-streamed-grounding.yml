@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   ci:
-    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'fix/dot-luma-streamed-grounding'
+    if: github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'fix/dot-luma-streamed-grounding' || github.head_ref == 'fix/dot-luma-pdf-attachment-copy')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

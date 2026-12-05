@@ -636,6 +636,24 @@ test('browser E2E on Elysia 2 + Bun: Activity & Sources, citations/mobile drawer
     `async (page) => {
       // Start fresh persistent chat with Luna
       await page.getByRole('button', { name: 'New chat', exact: true }).click();
+      // The two attachment hints must agree with the real picker (no unsupported PDF).
+      await page.getByText('Summarize notes, receipts, or screenshots', { exact: true })
+        .waitFor({ state: 'visible', timeout: 5000 });
+      const filePicker = page.locator('input[type="file"][accept*="image/gif"]');
+      if (await filePicker.getAttribute('accept') !== 'image/png,image/jpeg,image/webp,image/gif,.txt,.md,.csv,.json') {
+        throw new Error('Unexpected attachment picker formats');
+      }
+      await filePicker.evaluate((element) => {
+        const files = new DataTransfer();
+        files.items.add(new File(['synthetic'], 'fixture.gif', { type: 'image/gif' }));
+        element.dispatchEvent(new DragEvent('dragover', { bubbles: true, dataTransfer: files }));
+      });
+      await page.getByText('PNG, JPG, WebP, GIF, TXT, Markdown, CSV, or JSON', { exact: true })
+        .waitFor({ state: 'visible', timeout: 5000 });
+      await filePicker.evaluate((element) => {
+        // Clear the overlay with an empty drop; do not attach anything to chat.
+        element.dispatchEvent(new DragEvent('drop', { bubbles: true, dataTransfer: new DataTransfer() }));
+      });
       const input = page.getByRole('textbox', { name: 'Message input' });
       await input.fill('First question for Luna');
       await input.press('Enter');
