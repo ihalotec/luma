@@ -64,7 +64,7 @@ export async function smoke({ key, transport = fetch }) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const result = await smoke({ key: process.env.LLM_API_KEY });
+  const result = await smoke({ key: process.env.LUMA_LUNA_QA_9ROUTER_KEY });
   console.log('Luma Luna provider smoke: ' + result);
   if (result !== 'pass') process.exitCode = 1;
 }

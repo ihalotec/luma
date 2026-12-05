@@ -2,6 +2,12 @@ name: Luma Luna provider smoke (manual, synthetic prompt only)
 
 on:
   workflow_dispatch:
+    inputs:
+      approve_live_charge:
+        description: 'I verified the dedicated Environment key, approved quota, and saved main-only protection'
+        required: true
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -27,7 +33,8 @@ jobs:
         run: node --test qa/luma-luna-provider.synthetic.test.mjs
 
   live:
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'ihalotec/luma' && github.ref == 'refs/heads/main'
+    # A new dispatch with explicit approval is required for each live attempt.
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'ihalotec/luma' && github.ref == 'refs/heads/main' && inputs.approve_live_charge == true && github.run_attempt == 1
     needs: preflight
     environment: luma-luna-qa
     runs-on: ubuntu-24.04
@@ -41,6 +48,7 @@ jobs:
           node-version: '24'
           package-manager-cache: false
       - name: Send one synthetic prompt to Luna via 9Router
+        # Use this dedicated name only in luma-luna-qa; never create it at repository or organization scope.
         env:
-          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LUMA_LUNA_QA_9ROUTER_KEY: ${{ secrets.LUMA_LUNA_QA_9ROUTER_KEY }}
         run: node qa/luma-luna-provider.mjs
