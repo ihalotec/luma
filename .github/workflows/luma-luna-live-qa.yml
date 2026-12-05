@@ -1,0 +1,54 @@
+name: Luma Luna provider smoke (manual, synthetic prompt only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      approve_live_charge:
+        description: 'I verified the dedicated Environment key, approved quota, and saved main-only protection'
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: luma-luna-provider-smoke
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'ihalotec/luma' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Test with fake transport only
+        run: node --test qa/luma-luna-provider.synthetic.test.mjs
+
+  live:
+    # A new dispatch with explicit approval is required for each live attempt.
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'ihalotec/luma' && github.ref == 'refs/heads/main' && inputs.approve_live_charge == true && github.run_attempt == 1
+    needs: preflight
+    environment: luma-luna-qa
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Send one synthetic prompt to Luna via 9Router
+        # Use this dedicated name only in luma-luna-qa; never create it at repository or organization scope.
+        env:
+          LUMA_LUNA_QA_9ROUTER_KEY: ${{ secrets.LUMA_LUNA_QA_9ROUTER_KEY }}
+        run: node qa/luma-luna-provider.mjs
