@@ -1099,7 +1099,9 @@ test('Studio comments remain actionable until the originating revision succeeds'
     const send = (n) => studio.getByRole('button', { name: 'Send all (' + n + ')', exact: true });
     const persisted = () => page.evaluate((key) => JSON.parse(localStorage.getItem(key)), key);
     const requests = [];
+    const payloads = [];
     await page.route('**/api/tools/document', (route) => new Promise((resolve, reject) => {
+      payloads.push(route.request().postDataJSON());
       requests.push((response) => route.fulfill(response).then(resolve, reject));
     }));
     const waitRequest = async (n) => {
@@ -1119,8 +1121,21 @@ test('Studio comments remain actionable until the originating revision succeeds'
       throw new Error('A failed revision must not close comments or create another artifact');
     }
 
+    await studio.getByRole('button', { name: 'Close Document Studio', exact: true }).click();
+    const failedBubble = page.getByRole('alert').filter({ hasText: 'Could not complete response' }).last();
+    if (await failedBubble.getByRole('button', { name: 'Try again', exact: true }).count()) {
+      throw new Error('Studio failure must not offer generic regenerate');
+    }
+    await failedBubble.getByRole('button', { name: 'Open Studio to retry', exact: true }).click();
+    await studio.getByRole('heading', { name: 'Original document', exact: true }).waitFor();
+    if (requests.length !== 1) throw new Error('Opening Studio must not send a provider request');
     await send(2).click();
     await waitRequest(2);
+    if (payloads[1].existingContent !== 'Original body text' ||
+        !payloads[1].refinementInstruction?.includes('Fixture comment A') ||
+        !payloads[1].refinementInstruction?.includes('Fixture comment B')) {
+      throw new Error('Studio retry must send the source body and both submitted comments');
+    }
     await studio.getByRole('button', { name: 'Add comment to document', exact: true }).click();
     await studio.getByPlaceholder('Write what you\\'d like changed here...').fill('Fixture comment C');
     await studio.getByRole('button', { name: 'Add', exact: true }).click();
