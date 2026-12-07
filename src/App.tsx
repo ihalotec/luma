@@ -1221,15 +1221,11 @@ export default function App() {
     const formattedPrompt = formatArtifactCommentsForChat(artifact, openComments);
     if (!formattedPrompt || isBusy || isRefiningStudio) return;
 
+    const sourceMessage = [...currentMessages].reverse().find((m) => m.artifact?.id === artifact.id);
+    if (!sourceMessage) return;
+
     const now = Date.now();
-    const commentIds = new Set(openComments.map((c) => c.id));
-    const resolvedArtifact: StudioArtifact = {
-      ...artifact,
-      comments: (artifact.comments ?? []).map((c) =>
-        commentIds.has(c.id) ? { ...c, resolved: true } : c
-      ),
-      updatedAt: now,
-    };
+    const submittedCommentIds = new Set(openComments.map((c) => c.id));
 
     const userMsg: ChatMessage = {
       id: `msg-u-${now}`,
@@ -1253,9 +1249,9 @@ export default function App() {
       toolMode: userMsg.toolMode,
     };
 
-    // Mark comments resolved on the previous artifact and append new chat turn
+    // Leave comments actionable until a successful revision exists.
     updateMessagesForSession(activeThreadId, isTemporaryMode, (msgs) => [
-      ...msgs.map((m) => (m.artifact?.id === artifact.id ? { ...m, artifact: resolvedArtifact } : m)),
+      ...msgs,
       userMsg,
       assistantMsg,
     ]);
@@ -1309,14 +1305,32 @@ export default function App() {
         nextArtifact = res.artifact;
       }
 
-      updateMessagesForSession(activeThreadId, isTemporaryMode, (msgs) =>
-        msgs.map((m) =>
-          m.id === assistantMsg.id
-            ? { ...m, content: summary, artifact: nextArtifact, error: undefined }
-            : m
-        )
-      );
-      setActiveArtifactId(nextArtifact.id);
+      updateMessagesForSession(activeThreadId, isTemporaryMode, (msgs) => {
+        // A temporary session may have been discarded while the request was in flight.
+        if (!msgs.some((m) => m.id === assistantMsg.id)) return msgs;
+
+        return msgs.map((m) => {
+          if (m.id === assistantMsg.id) {
+            return { ...m, content: summary, artifact: nextArtifact, error: undefined };
+          }
+          const source = m.artifact;
+          if (m.id !== sourceMessage.id || !source || source.id !== artifact.id) return m;
+
+          // Read from current state so edits and comments added while waiting survive.
+          return {
+            ...m,
+            artifact: {
+              ...source,
+              comments: (source.comments ?? []).map((comment) =>
+                submittedCommentIds.has(comment.id) ? { ...comment, resolved: true } : comment
+              ),
+              updatedAt: nextArtifact.updatedAt,
+            },
+          };
+        });
+      });
+      // Don't reopen Studio or replace a different artifact the user opened meanwhile.
+      setActiveArtifactId((selected) => selected === artifact.id ? nextArtifact.id : selected);
       notify('Applied comments and updated artifact');
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Could not apply comments.';
@@ -1324,7 +1338,7 @@ export default function App() {
         msgs.map((m) => (m.id === assistantMsg.id ? { ...m, error: message } : m))
       );
     } finally {
-      setIsBusy(false);
+      if (!runTurnLockRef.current) setIsBusy(false);
       setIsRefiningStudio(false);
     }
   };
