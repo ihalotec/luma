@@ -1059,3 +1059,95 @@ test('browser E2E on Elysia 2 + Bun: Activity & Sources, citations/mobile drawer
   const consoleOutput = await runPlaywrightCli(session, ['console', 'error']);
   assert.match(consoleOutput, /Errors: 0/, `Unexpected browser console errors:\n${consoleOutput}`);
 });
+
+test('Studio comments remain actionable until the originating revision succeeds', async (t) => {
+  const upstream = await startDualFakeUpstream({ lunaQueue: [], geminiQueue: [], titleQueue: [] });
+  const appServer = await startBunElysiaServer(upstream.lunaBaseUrl, upstream.origin);
+  const session = `luma-studio-comments-${process.pid}`;
+  t.after(async () => {
+    try { await runPlaywrightCli(session, ['close']); } catch { /* Already closed. */ }
+    await appServer.close();
+    await upstream.close();
+  });
+  await runPlaywrightCli(session, ['open', '--browser=chromium', appServer.origin]);
+  await runPlaywrightCli(session, ['resize', '1440', '900']);
+  await runPlaywrightCli(session, ['run-code', `async (page) => {
+    const key = 'luma_workspace_threads_v2';
+    await page.evaluate((key) => {
+      const now = Date.now();
+      const makeThread = (id, title, messages) => ({ id, title, messages, createdAt: now, updatedAt: now, pinned: false });
+      localStorage.setItem(key, JSON.stringify([
+        makeThread('studio-origin', 'Studio origin fixture', [{
+          id: 'studio-document-message', role: 'assistant', content: 'Original fixture', createdAt: now,
+          artifact: {
+            id: 'studio-original-doc', type: 'document', title: 'Original document', subtitle: '',
+            category: 'Fixture', content: 'Original body text', updatedAt: now,
+            comments: ['A', 'B'].map((id) => ({ id, body: 'Fixture comment ' + id, targetLabel: 'Document', createdAt: now })),
+          },
+        }]),
+        makeThread('studio-other', 'Unrelated chat fixture', [{ id: 'other-answer', role: 'assistant', content: 'Unchanged other chat.', createdAt: now }]),
+      ]));
+      localStorage.setItem('luma_long_chat_seeded_v2', '1');
+      localStorage.setItem('luma_sidebar_mode_v1', 'expanded');
+    }, key);
+    await page.reload();
+    const origin = page.getByRole('button', { name: 'Studio origin fixture', exact: true });
+    const openOriginal = page.getByRole('button', { name: 'Open Original document in studio', exact: true });
+    await origin.click();
+    await openOriginal.click();
+    const studio = page.getByRole('region', { name: 'Document Studio' });
+    const send = (n) => studio.getByRole('button', { name: 'Send all (' + n + ')', exact: true });
+    const persisted = () => page.evaluate((key) => JSON.parse(localStorage.getItem(key)), key);
+    const requests = [];
+    await page.route('**/api/tools/document', (route) => new Promise((resolve, reject) => {
+      requests.push((response) => route.fulfill(response).then(resolve, reject));
+    }));
+    const waitRequest = async (n) => {
+      for (let i = 0; i < 100 && requests.length < n; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+      if (requests.length !== n) throw new Error('Expected exactly ' + n + ' synthetic document requests');
+    };
+    const revision = (title) => ({ status: 200, json: { title, summary: 'Synthetic revision saved.', subtitle: '', category: 'Fixture', content: 'Revised body text' } });
+
+    await send(2).click();
+    await waitRequest(1);
+    await studio.getByText('Fixture comment A', { exact: true }).waitFor();
+    await studio.getByText('Fixture comment B', { exact: true }).waitFor();
+    await requests[0]({ status: 502, json: { error: 'Synthetic revision failed' } });
+    await send(2).waitFor();
+    const failed = (await persisted()).find((x) => x.id === 'studio-origin');
+    if (failed.messages.filter((m) => m.artifact).length !== 1 || failed.messages[0].artifact.comments.some((c) => c.resolved)) {
+      throw new Error('A failed revision must not close comments or create another artifact');
+    }
+
+    await send(2).click();
+    await waitRequest(2);
+    await studio.getByRole('button', { name: 'Add comment to document', exact: true }).click();
+    await studio.getByPlaceholder('Write what you\\'d like changed here...').fill('Fixture comment C');
+    await studio.getByRole('button', { name: 'Add', exact: true }).click();
+    await studio.getByText('Fixture comment C', { exact: true }).waitFor();
+    await requests[1](revision('First revised document'));
+    await studio.getByRole('heading', { name: 'First revised document', exact: true }).waitFor();
+    const saved = (await persisted()).find((x) => x.id === 'studio-origin');
+    const comments = saved.messages[0].artifact.comments;
+    if (saved.messages.filter((m) => m.artifact).length !== 2 || comments.length !== 3 ||
+        comments.filter((c) => c.resolved).map((c) => c.id).join(',') !== 'A,B' ||
+        comments.find((c) => !c.resolved)?.body !== 'Fixture comment C') {
+      throw new Error('Successful retry must save one revision and resolve only the submitted comments');
+    }
+
+    await openOriginal.click();
+    const beforeSwitch = (await persisted()).find((x) => x.id === 'studio-other');
+    await send(1).click();
+    await waitRequest(3);
+    await page.getByRole('button', { name: 'Unrelated chat fixture', exact: true }).click();
+    await requests[2](revision('Background revised document'));
+    await page.waitForFunction((key) => JSON.parse(localStorage.getItem(key)).find((x) => x.id === 'studio-origin')
+      .messages.some((m) => m.artifact?.title === 'Background revised document'), key);
+    if (await studio.count() || JSON.stringify(beforeSwitch) !== JSON.stringify((await persisted()).find((x) => x.id === 'studio-other'))) {
+      throw new Error('Background revision must not reopen Studio or change the unrelated chat');
+    }
+    await origin.click();
+    await openOriginal.click();
+    await studio.getByText('Fixture comment C', { exact: true }).waitFor({ state: 'hidden' });
+  }`]);
+});
