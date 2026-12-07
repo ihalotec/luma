@@ -1092,7 +1092,7 @@ export default function App() {
   const handleRegenerate = async (assistantMessageId: string) => {
     if (isBusy || runTurnLockRef.current) return;
     const msgIdx = currentMessages.findIndex((m) => m.id === assistantMessageId);
-    if (msgIdx <= 0) return;
+    if (msgIdx <= 0 || currentMessages[msgIdx].studioRevisionSourceMessageId) return;
 
     const historyUpToUser = currentMessages.slice(0, msgIdx);
     const lastUserMsg = [...historyUpToUser].reverse().find((m) => m.role === 'user');
@@ -1335,7 +1335,11 @@ export default function App() {
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Could not apply comments.';
       updateMessagesForSession(activeThreadId, isTemporaryMode, (msgs) =>
-        msgs.map((m) => (m.id === assistantMsg.id ? { ...m, error: message } : m))
+        msgs.map((m) =>
+          m.id === assistantMsg.id
+            ? { ...m, error: message, studioRevisionSourceMessageId: sourceMessage.id }
+            : m
+        )
       );
     } finally {
       if (!runTurnLockRef.current) setIsBusy(false);
