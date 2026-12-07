@@ -174,6 +174,8 @@ export interface ChatMessage {
   activitySteps?: ActivityStep[];
   streamStatus?: ChatStreamStatus;
   error?: string;
+  /** Origin of a failed Studio comment revision; retry must use Studio, not generic regenerate. */
+  studioRevisionSourceMessageId?: string;
 }
 
 export interface ChatThread {
