@@ -97,7 +97,8 @@ export function MessageList({
         const isCurrentlyStreaming = isStreaming && isLast && msg.role === 'assistant';
 
         if (msg.role === 'user') {
-          const isEditing = editingId === msg.id;
+          const canEdit = !msg.studioRevisionSourceMessageId;
+          const isEditing = canEdit && editingId === msg.id;
           const isHighlighted = highlightedMessageId === msg.id;
 
           return (
@@ -207,18 +208,20 @@ export function MessageList({
                   )}
 
                   <div className="mt-1 flex items-center gap-1 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setEditingId(msg.id);
-                        setEditDraft(msg.content);
-                      }}
-                      aria-label="Edit message"
-                      title="Edit message"
-                      className="rounded-lg p-1.5 text-neutral-400 hover:bg-neutral-100 hover:text-neutral-800 dark:hover:bg-neutral-800 dark:hover:text-neutral-200"
-                    >
-                      <Pencil className="h-3.5 w-3.5" />
-                    </button>
+                    {canEdit && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingId(msg.id);
+                          setEditDraft(msg.content);
+                        }}
+                        aria-label="Edit message"
+                        title="Edit message"
+                        className="rounded-lg p-1.5 text-neutral-400 hover:bg-neutral-100 hover:text-neutral-800 dark:hover:bg-neutral-800 dark:hover:text-neutral-200"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => handleCopy(msg.id, msg.content)}
@@ -395,15 +398,17 @@ export function MessageList({
                       <Copy className="h-3.5 w-3.5" />
                     )}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => onRegenerate(msg.id)}
-                    aria-label="Regenerate response"
-                    title="Regenerate"
-                    className="rounded-lg p-1.5 transition-colors hover:bg-neutral-100 hover:text-neutral-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:hover:bg-neutral-800 dark:hover:text-neutral-200"
-                  >
-                    <RotateCcw className="h-3.5 w-3.5" />
-                  </button>
+                  {!msg.studioRevisionSourceMessageId && (
+                    <button
+                      type="button"
+                      onClick={() => onRegenerate(msg.id)}
+                      aria-label="Regenerate response"
+                      title="Regenerate"
+                      className="rounded-lg p-1.5 transition-colors hover:bg-neutral-100 hover:text-neutral-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:hover:bg-neutral-800 dark:hover:text-neutral-200"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => handleSpeak(msg.id, msg.content)}
