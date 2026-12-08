@@ -1132,7 +1132,7 @@ export default function App() {
   const handleEditUserMessage = async (messageId: string, nextContent: string) => {
     if (isBusy || runTurnLockRef.current) return;
     const idx = currentMessages.findIndex((m) => m.id === messageId);
-    if (idx === -1) return;
+    if (idx === -1 || currentMessages[idx].role !== 'user' || currentMessages[idx].studioRevisionSourceMessageId) return;
     runTurnLockRef.current = true;
 
     const editedUser: ChatMessage = {
@@ -1232,6 +1232,7 @@ export default function App() {
       role: 'user',
       content: formattedPrompt,
       createdAt: now,
+      studioRevisionSourceMessageId: sourceMessage.id,
       toolMode:
         artifact.type === 'slides'
           ? 'slides'
@@ -1246,6 +1247,7 @@ export default function App() {
       role: 'assistant',
       content: '',
       createdAt: now + 1,
+      studioRevisionSourceMessageId: sourceMessage.id,
       toolMode: userMsg.toolMode,
     };
 
@@ -1337,7 +1339,7 @@ export default function App() {
       updateMessagesForSession(activeThreadId, isTemporaryMode, (msgs) =>
         msgs.map((m) =>
           m.id === assistantMsg.id
-            ? { ...m, error: message, studioRevisionSourceMessageId: sourceMessage.id }
+            ? { ...m, error: message }
             : m
         )
       );
