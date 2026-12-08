@@ -90,11 +90,15 @@ export function MessageList({
   return (
     <div className="mx-auto w-full max-w-[740px] space-y-7 pt-6 pr-10 pb-10 pl-4 sm:pr-12 sm:pl-6">
       {messages.map((msg, idx) => {
+        const studioRevisionSource = msg.studioRevisionSourceMessageId
+          ? messages.find((entry) => entry.id === msg.studioRevisionSourceMessageId)?.artifact
+          : undefined;
         const isLast = idx === messages.length - 1;
         const isCurrentlyStreaming = isStreaming && isLast && msg.role === 'assistant';
 
         if (msg.role === 'user') {
-          const isEditing = editingId === msg.id;
+          const canEdit = !msg.studioRevisionSourceMessageId;
+          const isEditing = canEdit && editingId === msg.id;
           const isHighlighted = highlightedMessageId === msg.id;
 
           return (
@@ -204,18 +208,20 @@ export function MessageList({
                   )}
 
                   <div className="mt-1 flex items-center gap-1 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setEditingId(msg.id);
-                        setEditDraft(msg.content);
-                      }}
-                      aria-label="Edit message"
-                      title="Edit message"
-                      className="rounded-lg p-1.5 text-neutral-400 hover:bg-neutral-100 hover:text-neutral-800 dark:hover:bg-neutral-800 dark:hover:text-neutral-200"
-                    >
-                      <Pencil className="h-3.5 w-3.5" />
-                    </button>
+                    {canEdit && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingId(msg.id);
+                          setEditDraft(msg.content);
+                        }}
+                        aria-label="Edit message"
+                        title="Edit message"
+                        className="rounded-lg p-1.5 text-neutral-400 hover:bg-neutral-100 hover:text-neutral-800 dark:hover:bg-neutral-800 dark:hover:text-neutral-200"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => handleCopy(msg.id, msg.content)}
@@ -302,15 +308,24 @@ export function MessageList({
                               : 'Could not complete response'}
                         </p>
                         <p className="mt-0.5 text-xs opacity-90">{msg.error}</p>
-                        <button
-                          type="button"
-                          onClick={() => onRegenerate(msg.id)}
-                          disabled={isStreaming}
-                          className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-red-300 bg-white px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-50 dark:border-red-800 dark:bg-red-950/60 dark:text-red-200 dark:hover:bg-red-900/50"
-                        >
-                          <RotateCcw className="h-3 w-3" />
-                          <span>Try again</span>
-                        </button>
+                        {msg.studioRevisionSourceMessageId && (
+                          <p className="mt-0.5 text-xs opacity-90">
+                            {studioRevisionSource
+                              ? 'To retry, open Studio and send the open comments again.'
+                              : 'The original artifact is no longer available in this chat.'}
+                          </p>
+                        )}
+                        {(!msg.studioRevisionSourceMessageId || studioRevisionSource) && (
+                          <button
+                            type="button"
+                            onClick={() => studioRevisionSource ? onOpenArtifact(studioRevisionSource) : onRegenerate(msg.id)}
+                            disabled={isStreaming}
+                            className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-red-300 bg-white px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-50 dark:border-red-800 dark:bg-red-950/60 dark:text-red-200 dark:hover:bg-red-900/50"
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                            <span>{studioRevisionSource ? 'Open Studio to retry' : 'Try again'}</span>
+                          </button>
+                        )}
                       </div>
                     </div>
                   </>
@@ -383,15 +398,17 @@ export function MessageList({
                       <Copy className="h-3.5 w-3.5" />
                     )}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => onRegenerate(msg.id)}
-                    aria-label="Regenerate response"
-                    title="Regenerate"
-                    className="rounded-lg p-1.5 transition-colors hover:bg-neutral-100 hover:text-neutral-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:hover:bg-neutral-800 dark:hover:text-neutral-200"
-                  >
-                    <RotateCcw className="h-3.5 w-3.5" />
-                  </button>
+                  {!msg.studioRevisionSourceMessageId && (
+                    <button
+                      type="button"
+                      onClick={() => onRegenerate(msg.id)}
+                      aria-label="Regenerate response"
+                      title="Regenerate"
+                      className="rounded-lg p-1.5 transition-colors hover:bg-neutral-100 hover:text-neutral-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 dark:hover:bg-neutral-800 dark:hover:text-neutral-200"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => handleSpeak(msg.id, msg.content)}

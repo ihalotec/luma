@@ -174,6 +174,8 @@ export interface ChatMessage {
   activitySteps?: ActivityStep[];
   streamStatus?: ChatStreamStatus;
   error?: string;
+  /** Origin of a Studio comment revision; its generated turns must not use generic edit or regenerate. */
+  studioRevisionSourceMessageId?: string;
 }
 
 export interface ChatThread {
