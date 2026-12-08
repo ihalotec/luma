@@ -1085,7 +1085,10 @@ test('Studio comments remain actionable until the originating revision succeeds'
             comments: ['A', 'B'].map((id) => ({ id, body: 'Fixture comment ' + id, targetLabel: 'Document', createdAt: now })),
           },
         }]),
-        makeThread('studio-other', 'Unrelated chat fixture', [{ id: 'other-answer', role: 'assistant', content: 'Unchanged other chat.', createdAt: now }]),
+        makeThread('studio-other', 'Unrelated chat fixture', [
+          { id: 'other-prompt', role: 'user', content: 'A normal editable message.', createdAt: now },
+          { id: 'other-answer', role: 'assistant', content: 'Unchanged other chat.', createdAt: now },
+        ]),
       ]));
       localStorage.setItem('luma_long_chat_seeded_v2', '1');
       localStorage.setItem('luma_sidebar_mode_v1', 'expanded');
@@ -1122,6 +1125,11 @@ test('Studio comments remain actionable until the originating revision succeeds'
     }
 
     await studio.getByRole('button', { name: 'Close Document Studio', exact: true }).click();
+    const studioPrompts = page.locator('[data-message-turn="user"]');
+    await studioPrompts.first().waitFor();
+    if (await studioPrompts.getByRole('button', { name: 'Edit message', exact: true }).count()) {
+      throw new Error('Failed Studio requests must not expose generic chat editing');
+    }
     const failedBubble = page.getByRole('alert').filter({ hasText: 'Could not complete response' }).last();
     if (await failedBubble.getByRole('button', { name: 'Try again', exact: true }).count()) {
       throw new Error('Studio failure must not offer generic regenerate');
@@ -1164,5 +1172,23 @@ test('Studio comments remain actionable until the originating revision succeeds'
     await origin.click();
     await openOriginal.click();
     await studio.getByText('Fixture comment C', { exact: true }).waitFor({ state: 'hidden' });
+    await page.reload();
+    await origin.click();
+    for (const title of ['First revised document', 'Background revised document']) {
+      const open = page.getByRole('button', { name: 'Open ' + title + ' in studio', exact: true });
+      await open.waitFor();
+      const revision = page.locator('main article').filter({ has: open });
+      if (await revision.count() !== 1 || await revision.getByRole('button', { name: 'Regenerate response', exact: true }).count()) {
+        throw new Error('A saved Studio revision must not expose generic regenerate');
+      }
+    }
+    if (await studioPrompts.count() !== 3 ||
+        await studioPrompts.getByRole('button', { name: 'Edit message', exact: true }).count()) {
+      throw new Error('Persisted Studio requests and revisions must not expose generic edit or regenerate');
+    }
+    await page.getByRole('button', { name: 'Unrelated chat fixture', exact: true }).click();
+    await page.getByRole('button', { name: 'Edit message', exact: true }).click();
+    await page.getByRole('textbox', { name: 'Edit message' }).waitFor();
+    await page.getByRole('button', { name: 'Cancel', exact: true }).click();
   }`]);
 });
